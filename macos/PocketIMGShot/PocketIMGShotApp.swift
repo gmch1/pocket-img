@@ -17,20 +17,7 @@ struct PocketIMGShotApp: App {
             )) {
                 controller.startCapture()
             }
-            .disabled(controller.isCapturing || controller.isUploading)
-
-            Button(
-                controller.isVideoRecording
-                    ? L10n.text("menu.stop_video", language: settings.language)
-                    : L10n.format(
-                        "menu.record_video",
-                        language: settings.language,
-                        settings.videoHotKey.localizedDisplayName(language: settings.language)
-                    )
-            ) {
-                controller.toggleVideoRecording()
-            }
-            .disabled(!controller.canToggleVideoRecording)
+            .disabled(!controller.canStartCapture)
 
             if !controller.statusMessage.isEmpty {
                 Divider()

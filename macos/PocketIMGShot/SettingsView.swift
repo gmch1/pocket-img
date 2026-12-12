@@ -66,20 +66,6 @@ struct SettingsView: View {
                     )
                         .frame(width: 170, height: 28)
                 }
-                HStack {
-                    Text(L10n.text("settings.video_hotkey", language: settings.language))
-                    SettingsHelpButton(
-                        text: L10n.text("settings.hotkey.help", language: settings.language)
-                    )
-                    Spacer()
-                    HotKeyRecorder(
-                        hotKey: $settings.videoHotKey,
-                        language: settings.language,
-                        onChange: controller.persistVideoHotKey,
-                        onRecordingChanged: controller.setHotKeyRecording
-                    )
-                        .frame(width: 170, height: 28)
-                }
                 if !settings.hotKeyRegistrationError.isEmpty {
                     Text(settings.hotKeyRegistrationError)
                         .font(.caption)
@@ -96,7 +82,7 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 500, height: 470)
+        .frame(width: 500, height: 430)
         .padding()
     }
 }

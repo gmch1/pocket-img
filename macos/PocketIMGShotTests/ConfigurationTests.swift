@@ -296,12 +296,6 @@ final class ConfigurationTests: XCTestCase {
         XCTAssertEqual(HotKey.default.modifiers, 0)
     }
 
-    func testDefaultVideoHotKeyIsF2() {
-        XCTAssertEqual(HotKey.videoDefault.keyCode, UInt32(kVK_F2))
-        XCTAssertEqual(HotKey.videoDefault.displayName, "F2")
-        XCTAssertEqual(HotKey.videoDefault.modifiers, 0)
-    }
-
     func testGlobalHotKeysOnlyHandleTheirOwnCarbonIdentifier() {
         let captureHotKey = GlobalHotKey(identifier: 1)
         let escapeHotKey = GlobalHotKey(identifier: 2)
@@ -348,7 +342,6 @@ final class ConfigurationTests: XCTestCase {
         settings.serverAddress = "https://img.example.com/"
         settings.token = "test-token"
         settings.hotKey = HotKey(keyCode: 3, modifiers: 256, keyLabel: "F")
-        settings.videoHotKey = HotKey(keyCode: 4, modifiers: 512, keyLabel: "H")
         settings.persistLanguage(.english)
         settings.updateAnnotationStyle(AnnotationStylePreferences(
             rectangleLineWidth: 5.5,
@@ -362,7 +355,6 @@ final class ConfigurationTests: XCTestCase {
         XCTAssertEqual(restored.serverAddress, "https://img.example.com")
         XCTAssertEqual(restored.token, "test-token")
         XCTAssertEqual(restored.hotKey, settings.hotKey)
-        XCTAssertEqual(restored.videoHotKey, settings.videoHotKey)
         XCTAssertEqual(restored.language, .english)
         XCTAssertEqual(restored.annotationStyle, settings.annotationStyle)
         let attributes = try FileManager.default.attributesOfItem(atPath: settingsURL.path)
@@ -393,13 +385,11 @@ final class ConfigurationTests: XCTestCase {
         XCTAssertEqual(migrated.serverAddress, "https://img.example.com")
         XCTAssertEqual(migrated.token, "legacy-token")
         XCTAssertEqual(migrated.hotKey, .default)
-        XCTAssertEqual(migrated.videoHotKey, .videoDefault)
         let storedObject = try XCTUnwrap(
             JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any]
         )
-        XCTAssertEqual(storedObject["schemaVersion"] as? Int, 6)
+        XCTAssertEqual(storedObject["schemaVersion"] as? Int, 7)
         XCTAssertEqual(storedObject["hotKeyLabel"] as? String, "F1")
-        XCTAssertEqual(storedObject["gifHotKeyLabel"] as? String, "F2")
     }
 
     @MainActor
@@ -463,56 +453,59 @@ final class ConfigurationTests: XCTestCase {
 
         let restored = AppSettings(settingsURL: settingsURL)
         XCTAssertEqual(restored.hotKey.displayName, "F2")
-        XCTAssertEqual(restored.videoHotKey, .videoDefault)
     }
 
     @MainActor
-    func testVideoHotKeyPersistsWithoutOverwritingScreenshotHotKey() throws {
+    func testRemovingLegacyRecordingShortcutPreservesScreenshotSettings() throws {
         let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("PocketIMGShotVideoHotKeyTests-\(UUID().uuidString)", isDirectory: true)
-        let settingsURL = directory.appendingPathComponent("settings.json")
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let screenshotHotKey = HotKey(keyCode: 3, modifiers: 256, keyLabel: "F")
-        let videoHotKey = HotKey(keyCode: 4, modifiers: 512, keyLabel: "H")
-        let settings = AppSettings(settingsURL: settingsURL)
-
-        settings.persistHotKey(screenshotHotKey)
-        settings.persistVideoHotKey(videoHotKey)
-
-        let restored = AppSettings(settingsURL: settingsURL)
-        XCTAssertEqual(restored.hotKey, screenshotHotKey)
-        XCTAssertEqual(restored.videoHotKey, videoHotKey)
-    }
-
-    @MainActor
-    func testAddingVideoShortcutDoesNotRewriteAnExistingScreenshotF2() throws {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("PocketIMGShotVideoMigrationTests-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("PocketIMGShotShortcutMigrationTests-\(UUID().uuidString)", isDirectory: true)
         let settingsURL = directory.appendingPathComponent("settings.json")
         defer { try? FileManager.default.removeItem(at: directory) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let previousSchemaJSON = """
         {
-          "schemaVersion": 5,
+          "schemaVersion": 6,
           "serverAddress": "https://img.example.com",
           "token": "token",
           "hotKeyCode": \(UInt32(kVK_F2)),
           "hotKeyModifiers": 0,
-          "hotKeyLabel": "F2"
+          "hotKeyLabel": "F2",
+          "gifHotKeyCode": 4,
+          "gifHotKeyModifiers": 512,
+          "gifHotKeyLabel": "H",
+          "language": "en",
+          "annotationStyle": {
+            "rectangleLineWidth": 5,
+            "arrowLineWidth": 5,
+            "textFontSize": 28,
+            "color": "blue"
+          }
         }
         """
         try XCTUnwrap(previousSchemaJSON.data(using: .utf8)).write(to: settingsURL)
 
         let migrated = AppSettings(settingsURL: settingsURL)
 
-        XCTAssertEqual(migrated.hotKey, .videoDefault)
-        XCTAssertEqual(migrated.videoHotKey, .videoDefault)
+        XCTAssertEqual(migrated.hotKey, HotKey(keyCode: UInt32(kVK_F2), modifiers: 0, keyLabel: "F2"))
         let storedObject = try XCTUnwrap(
             JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any]
         )
-        XCTAssertEqual(storedObject["schemaVersion"] as? Int, 6)
-        XCTAssertEqual(storedObject["hotKeyLabel"] as? String, "F2")
-        XCTAssertEqual(storedObject["gifHotKeyLabel"] as? String, "F2")
+        XCTAssertEqual(storedObject["schemaVersion"] as? Int, 7)
+        XCTAssertNil(storedObject["gifHotKeyCode"])
+        XCTAssertNil(storedObject["gifHotKeyModifiers"])
+        XCTAssertNil(storedObject["gifHotKeyLabel"])
+
+        let restored = AppSettings(settingsURL: settingsURL)
+        XCTAssertEqual(restored.hotKey, migrated.hotKey)
+        XCTAssertEqual(restored.serverAddress, "https://img.example.com")
+        XCTAssertEqual(restored.token, "token")
+        XCTAssertEqual(restored.language, .english)
+        XCTAssertEqual(restored.annotationStyle, AnnotationStylePreferences(
+            rectangleLineWidth: 5,
+            arrowLineWidth: 5,
+            textFontSize: 28,
+            color: .blue
+        ))
     }
 
     @MainActor
@@ -547,7 +540,7 @@ final class ConfigurationTests: XCTestCase {
         let storedObject = try XCTUnwrap(
             JSONSerialization.jsonObject(with: Data(contentsOf: settingsURL)) as? [String: Any]
         )
-        XCTAssertEqual(storedObject["schemaVersion"] as? Int, 6)
+        XCTAssertEqual(storedObject["schemaVersion"] as? Int, 7)
     }
 
     @MainActor
@@ -575,8 +568,8 @@ final class ConfigurationTests: XCTestCase {
             "截图快捷键"
         )
         XCTAssertEqual(
-            L10n.text("settings.video_hotkey", language: .english),
-            "Record Video Shortcut"
+            L10n.text("settings.screenshot_hotkey", language: .english),
+            "Screenshot Shortcut"
         )
         let space = HotKey(keyCode: UInt32(kVK_Space), modifiers: 0, keyLabel: "Space")
         XCTAssertEqual(space.localizedDisplayName(language: .simplifiedChinese), "空格")
