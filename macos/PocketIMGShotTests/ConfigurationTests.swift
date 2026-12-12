@@ -1,4 +1,5 @@
 import Carbon.HIToolbox
+import ServiceManagement
 import XCTest
 @testable import PocketIMGShot
 
@@ -311,22 +312,127 @@ final class ConfigurationTests: XCTestCase {
     }
 
     @MainActor
-    func testUploadIsAvailableOnlyWithACompleteBackendConfiguration() {
-        let settings = AppSettings(
-            settingsURL: FileManager.default.temporaryDirectory
-                .appendingPathComponent("PocketIMGShotUploadState-\(UUID().uuidString).json")
-        )
+    func testLoginItemFollowsSystemChangesWithoutRegisteringOnLaunch() {
+        let service = TestLoginItemService()
+        let login = LaunchAtLogin(service: service)
+        XCTAssertEqual(login.status, .notRegistered)
+        XCTAssertEqual(service.registerCount, 0)
 
+        login.setEnabled(true)
+        login.setEnabled(true)
+        XCTAssertEqual(login.status, .enabled)
+        XCTAssertEqual(service.registerCount, 1)
+
+        service.status = .requiresApproval
+        login.refresh()
+        XCTAssertEqual(login.status, .requiresApproval)
+        login.setEnabled(true)
+        XCTAssertEqual(service.registerCount, 1)
+
+        service.status = .enabled
+        login.refresh()
+        XCTAssertEqual(login.status, .enabled)
+        login.setEnabled(false)
+        XCTAssertEqual(login.status, .notRegistered)
+        XCTAssertFalse(login.updateFailed)
+    }
+
+    @MainActor
+    func testMissingLoginItemReflectsSystemStatusAndCanRecover() {
+        let service = TestLoginItemService()
+        service.status = .notFound
+        service.failChanges = true
+        let login = LaunchAtLogin(service: service)
+        login.setEnabled(true)
+        XCTAssertEqual(login.status, .notFound)
+        XCTAssertTrue(login.updateFailed)
+
+        service.status = .notRegistered
+        login.refresh()
+        XCTAssertFalse(login.updateFailed)
+        service.failChanges = false
+        login.setEnabled(true)
+        XCTAssertEqual(login.status, .enabled)
+    }
+
+    @MainActor
+    func testPendingLoginItemCanBeCancelled() {
+        let service = TestLoginItemService()
+        service.needsApproval = true
+        let login = LaunchAtLogin(service: service)
+        login.setEnabled(true)
+        XCTAssertEqual(login.status, .requiresApproval)
+        XCTAssertFalse(login.updateFailed)
+        login.setEnabled(false)
+        XCTAssertEqual(login.status, .notRegistered)
+    }
+
+    @MainActor
+    func testFailedLoginChangesKeepActualSystemStatus() {
+        let service = TestLoginItemService()
+        let login = LaunchAtLogin(service: service)
+        service.failChanges = true
+        login.setEnabled(true)
+        XCTAssertTrue(login.updateFailed)
+        XCTAssertEqual(login.status, .notRegistered)
+
+        service.status = .enabled
+        login.setEnabled(false)
+        XCTAssertTrue(login.updateFailed)
+        XCTAssertEqual(login.status, .enabled)
+        service.failChanges = false
+        login.setEnabled(false)
+        XCTAssertFalse(login.updateFailed)
+        XCTAssertEqual(login.status, .notRegistered)
+    }
+
+    @MainActor
+    func testUploadUsesOnlySavedConnectionAndCanBeDisabled() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PocketIMGShotUploadState-\(UUID().uuidString)", isDirectory: true)
+        let settingsURL = directory.appendingPathComponent("settings.json")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let settings = AppSettings(settingsURL: settingsURL)
+
+        try settings.save(serverAddress: "", token: "")
+        XCTAssertFalse(settings.hasUploadConfiguration)
+        XCTAssertThrowsError(try settings.save(serverAddress: "https://img.example.com", token: ""))
+        XCTAssertThrowsError(try settings.save(serverAddress: "", token: "token"))
         XCTAssertFalse(settings.hasUploadConfiguration)
 
-        settings.serverAddress = "https://img.example.com"
-        XCTAssertFalse(settings.hasUploadConfiguration)
-
-        settings.token = "test-token"
+        try settings.save(serverAddress: "https://img.example.com/", token: " test-token ")
         XCTAssertTrue(settings.hasUploadConfiguration)
+        let saved = try settings.serviceConfiguration()
+        XCTAssertEqual(saved.token, "test-token")
+        XCTAssertThrowsError(try settings.save(serverAddress: "not-a-url", token: "draft"))
+        settings.persistLanguage(.english)
+        settings.flushAnnotationStyle()
+        XCTAssertEqual(try settings.serviceConfiguration(), saved)
+        XCTAssertEqual(try AppSettings(settingsURL: settingsURL).serviceConfiguration(), saved)
 
-        settings.serverAddress = "not-a-url"
+        try settings.save(serverAddress: "", token: "")
         XCTAssertFalse(settings.hasUploadConfiguration)
+        let restored = AppSettings(settingsURL: settingsURL)
+        XCTAssertFalse(restored.hasUploadConfiguration)
+        XCTAssertEqual(restored.language, .english)
+    }
+
+    @MainActor
+    func testFailedSettingsWriteKeepsPreviouslySavedUploadTarget() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PocketIMGShotSaveFailure-\(UUID().uuidString)", isDirectory: true)
+        let settingsURL = directory.appendingPathComponent("settings.json")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let settings = AppSettings(settingsURL: settingsURL)
+        try settings.save(serverAddress: "https://img.example.com", token: "saved")
+        let saved = try settings.serviceConfiguration()
+
+        // A directory in place of the file makes the write fail regardless of file permissions.
+        try FileManager.default.removeItem(at: settingsURL)
+        try FileManager.default.createDirectory(at: settingsURL, withIntermediateDirectories: false)
+        XCTAssertThrowsError(try settings.save(serverAddress: "https://draft.example.com", token: "draft"))
+        XCTAssertEqual(try settings.serviceConfiguration(), saved)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["settings.json"])
     }
 
     @MainActor
@@ -339,8 +445,6 @@ final class ConfigurationTests: XCTestCase {
         }
 
         let settings = AppSettings(settingsURL: settingsURL)
-        settings.serverAddress = "https://img.example.com/"
-        settings.token = "test-token"
         settings.hotKey = HotKey(keyCode: 3, modifiers: 256, keyLabel: "F")
         settings.persistLanguage(.english)
         settings.updateAnnotationStyle(AnnotationStylePreferences(
@@ -349,7 +453,7 @@ final class ConfigurationTests: XCTestCase {
             textFontSize: 28,
             color: .blue
         ))
-        try settings.save()
+        try settings.save(serverAddress: "https://img.example.com/", token: "test-token")
 
         let restored = AppSettings(settingsURL: settingsURL)
         XCTAssertEqual(restored.serverAddress, "https://img.example.com")
@@ -443,8 +547,6 @@ final class ConfigurationTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
 
         let settings = AppSettings(settingsURL: settingsURL)
-        settings.serverAddress = "https://img.example.com"
-        settings.token = "token"
         settings.persistHotKey(HotKey(
             keyCode: UInt32(kVK_F2),
             modifiers: 0,
@@ -547,6 +649,8 @@ final class ConfigurationTests: XCTestCase {
     func testExplicitLanguageResourcesAndShortcutLabels() {
         XCTAssertEqual(L10n.text("settings.save", language: .simplifiedChinese), "保存")
         XCTAssertEqual(L10n.text("settings.save", language: .english), "Save")
+        XCTAssertEqual(L10n.text("settings.launch_at_login", language: .english), "Launch at Login")
+        XCTAssertEqual(L10n.text("settings.launch_at_login", language: .simplifiedChinese), "登录时自动启动")
         XCTAssertEqual(
             L10n.text("settings.server_address.help", language: .simplifiedChinese),
             "局域网地址支持 HTTP。"
@@ -595,5 +699,23 @@ private final class ColorCopyExitObserver: CaptureOverlayViewDelegate {
 
     func captureOverlay(_ overlay: CaptureOverlayView, didFailWith error: Error) {
         XCTFail("Unexpected color copy error: \(error)")
+    }
+}
+
+private final class TestLoginItemService: LoginItemService {
+    var status: SMAppService.Status = .notRegistered
+    var registerCount = 0
+    var needsApproval = false
+    var failChanges = false
+
+    func register() throws {
+        registerCount += 1
+        if failChanges { throw CocoaError(.fileWriteNoPermission) }
+        status = needsApproval ? .requiresApproval : .enabled
+    }
+
+    func unregister() throws {
+        if failChanges { throw CocoaError(.fileWriteNoPermission) }
+        status = .notRegistered
     }
 }
