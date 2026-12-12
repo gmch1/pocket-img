@@ -14,9 +14,11 @@ final class AppController: ObservableObject {
         case screenshot
         case uploading
         case uploadFailure
+        case copyingLink
     }
 
     @Published private var activity: Activity = .idle
+    @Published private var pendingLink: URL?
     @Published private(set) var statusMessage = ""
     @Published private(set) var canCheckForUpdates = false
 
@@ -31,6 +33,7 @@ final class AppController: ObservableObject {
     private var clientConfiguration: ServiceConfiguration?
 
     var canStartCapture: Bool { activity == .idle }
+    var hasPendingLink: Bool { pendingLink != nil }
 
     private init() {
         let shouldStartUpdater = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
@@ -98,18 +101,26 @@ final class AppController: ObservableObject {
         }
     }
 
-    func saveSettings() {
+    func saveSettings(serverAddress: String, token: String) -> Bool {
         do {
-            try settings.save()
+            let previous = try? settings.serviceConfiguration()
+            try settings.save(serverAddress: serverAddress, token: token)
+            if previous != (try? settings.serviceConfiguration()) {
+                pendingLink = nil
+            }
             client = nil
             clientConfiguration = nil
             registerHotKey()
-            toast.show(L10n.text("toast.settings_saved", language: settings.language))
+            if settings.hotKeyRegistrationError.isEmpty {
+                toast.show(L10n.text("toast.settings_saved", language: settings.language))
+            }
+            return true
         } catch {
             showError(
                 title: L10n.text("alert.settings_save_failed", language: settings.language),
                 message: localizedDescription(for: error)
             )
+            return false
         }
     }
 
@@ -207,14 +218,8 @@ final class AppController: ObservableObject {
                     clientConfiguration = configuration
                 }
                 let url = try await client.upload(payload)
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(url.absoluteString, forType: .string)
-                activity = .idle
-                let completedStatus = L10n.text("status.link_copied", language: settings.language)
-                statusMessage = completedStatus
                 DiagnosticLog.record("upload finished")
-                toast.show(L10n.text("toast.upload_complete", language: settings.language))
-                clearStatusLater(expected: completedStatus)
+                finishLinkCopy(url, for: configuration)
             } catch {
                 DiagnosticLog.record(error, phase: "upload")
                 activity = .uploadFailure
@@ -222,6 +227,53 @@ final class AppController: ObservableObject {
                 toast.dismiss()
                 offerUploadRetry(payload, error: error)
             }
+        }
+    }
+
+    func retryLinkCopy() {
+        guard canStartCapture, let pendingLink,
+              let configuration = try? settings.serviceConfiguration() else { return }
+        finishLinkCopy(pendingLink, for: configuration)
+    }
+
+    private func finishLinkCopy(_ url: URL, for configuration: ServiceConfiguration) {
+        activity = .copyingLink
+        defer { activity = .idle }
+        let copied = copyUploadedLink(url)
+        pendingLink = !copied && configuration == (try? settings.serviceConfiguration()) ? url : nil
+        guard copied else {
+            statusMessage = ""
+            return
+        }
+        let completedStatus = L10n.text("status.link_copied", language: settings.language)
+        statusMessage = completedStatus
+        toast.show(L10n.text("toast.upload_complete", language: settings.language))
+        clearStatusLater(expected: completedStatus)
+    }
+
+    private func copyUploadedLink(_ url: URL) -> Bool {
+        let pasteboard = NSPasteboard.general
+        while true {
+            pasteboard.clearContents()
+            if pasteboard.setString(url.absoluteString, forType: .string) { return true }
+
+            // The server already saved the image. Only retry the clipboard write.
+            DiagnosticLog.record("uploaded link clipboard write failed")
+            toast.dismiss()
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = L10n.text("alert.link_copy_failed", language: settings.language)
+            let link = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
+            link.stringValue = url.absoluteString
+            link.isEditable = false
+            link.isSelectable = true
+            link.cell?.usesSingleLineMode = true
+            link.cell?.isScrollable = true
+            alert.accessoryView = link
+            alert.addButton(withTitle: L10n.text("button.retry", language: settings.language))
+            alert.addButton(withTitle: L10n.text("button.cancel", language: settings.language))
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            guard alert.runModal() == .alertFirstButtonReturn else { return false }
         }
     }
 

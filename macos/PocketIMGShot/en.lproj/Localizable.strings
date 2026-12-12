@@ -3,12 +3,18 @@
 "language.english" = "English";
 
 "menu.capture" = "Capture (%@)";
+"menu.retry_link_copy" = "Retry Copying Uploaded Link";
 "menu.check_updates" = "Check for Updates…";
 "menu.settings" = "Settings…";
 "menu.quit" = "Quit PocketIMG Shot";
 
 "settings.general.section" = "General";
 "settings.language" = "Language";
+"settings.launch_at_login" = "Launch at Login";
+"settings.approve_login" = "Allow in System Settings…";
+"settings.remove_login" = "Remove Login Item";
+"settings.login_unavailable" = "macOS couldn’t find the login item. Move PocketIMG Shot to Applications and reopen it.";
+"settings.login_failed" = "Couldn’t update the login item. Check Login Items in System Settings.";
 "settings.service.section" = "PocketIMG Service";
 "settings.server_address" = "Server Address";
 "settings.server_address.help" = "HTTP is supported for local network addresses.";
@@ -48,6 +54,7 @@
 "alert.capture_failed" = "Couldn’t Create Screenshot";
 "alert.copy_failed" = "Couldn’t Copy Screenshot";
 "alert.pin_failed" = "Couldn’t Pin Screenshot";
+"alert.link_copy_failed" = "Screenshot uploaded, but the link couldn’t be copied.";
 "alert.upload_failed" = "Screenshot Upload Failed";
 "alert.screen_permission_title" = "Screen Recording Permission Required";
 "alert.screen_permission_body" = "PocketIMG Shot captures still images without audio. Allow this app in System Settings → Privacy & Security → Screen & System Audio Recording, then reopen it.";

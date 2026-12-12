@@ -1,5 +1,6 @@
 import Combine
 import Carbon.HIToolbox
+import Darwin
 import Foundation
 
 private struct StoredSettings: Codable {
@@ -43,17 +44,30 @@ private struct SettingsStore {
             [.posixPermissions: 0o700],
             ofItemAtPath: directory.path
         )
-        try JSONEncoder().encode(value).write(to: fileURL, options: [.atomic])
+        // Publish the new settings only after the file permissions are in place.
+        let temporary = directory.appendingPathComponent(".settings-\(UUID().uuidString).tmp")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        try JSONEncoder().encode(value).write(to: temporary, options: .withoutOverwriting)
         try FileManager.default.setAttributes(
             [.posixPermissions: 0o600],
-            ofItemAtPath: fileURL.path
+            ofItemAtPath: temporary.path
         )
+        guard rename(temporary.path, fileURL.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 }
 
 struct ServiceConfiguration: Equatable, Sendable {
     let baseURL: URL
     let token: String
+
+    static func validated(serverAddress: String, token: String) throws -> Self {
+        let url = try normalizeBaseURL(serverAddress)
+        let normalizedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedToken.isEmpty else { throw SettingsError.missingToken }
+        return Self(baseURL: url, token: normalizedToken)
+    }
 
     static func normalizeBaseURL(_ rawValue: String) throws -> URL {
         let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -104,8 +118,8 @@ enum SettingsError: LocalizedError, AppLocalizedError {
 final class AppSettings: ObservableObject {
     private static let currentSchemaVersion = 7
 
-    @Published var serverAddress: String
-    @Published var token: String
+    @Published private(set) var serverAddress: String
+    @Published private(set) var token: String
     @Published var hotKey: HotKey
     @Published var language: AppLanguage
     @Published var hotKeyRegistrationError = ""
@@ -172,20 +186,29 @@ final class AppSettings: ObservableObject {
         }
     }
 
-    func save() throws {
-        let configuration = try serviceConfiguration()
+    func save(serverAddress: String, token: String) throws {
+        let isEmpty = serverAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let configuration: ServiceConfiguration?
+        if isEmpty {
+            configuration = nil
+        } else {
+            configuration = try ServiceConfiguration.validated(serverAddress: serverAddress, token: token)
+        }
+        let address = configuration?.baseURL.absoluteString ?? ""
+        let credential = configuration?.token ?? ""
         try store.save(StoredSettings(
             schemaVersion: Self.currentSchemaVersion,
-            serverAddress: configuration.baseURL.absoluteString,
-            token: configuration.token,
+            serverAddress: address,
+            token: credential,
             hotKeyCode: hotKey.keyCode,
             hotKeyModifiers: hotKey.modifiers,
             hotKeyLabel: hotKey.keyLabel,
             annotationStyle: annotationStyle,
             language: language
         ))
-        serverAddress = configuration.baseURL.absoluteString
-        token = configuration.token
+        self.serverAddress = address
+        self.token = credential
     }
 
     func persistHotKey(_ value: HotKey) {
@@ -261,12 +284,7 @@ final class AppSettings: ObservableObject {
     }
 
     func serviceConfiguration() throws -> ServiceConfiguration {
-        let url = try ServiceConfiguration.normalizeBaseURL(serverAddress)
-        let normalizedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalizedToken.isEmpty else {
-            throw SettingsError.missingToken
-        }
-        return ServiceConfiguration(baseURL: url, token: normalizedToken)
+        try ServiceConfiguration.validated(serverAddress: serverAddress, token: token)
     }
 
     var hasUploadConfiguration: Bool {

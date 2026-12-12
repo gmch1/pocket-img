@@ -1,9 +1,15 @@
+import AppKit
+import Combine
+import ServiceManagement
 import SwiftUI
 
 @MainActor
 struct SettingsView: View {
     let controller: AppController
     @ObservedObject private var settings: AppSettings
+    @StateObject private var launchAtLogin = LaunchAtLogin()
+    @State private var serverAddress = ""
+    @State private var token = ""
 
     init(controller: AppController) {
         self.controller = controller
@@ -24,6 +30,34 @@ struct SettingsView: View {
                         Text(language.displayName(in: settings.language)).tag(language)
                     }
                 }
+
+                Toggle(
+                    L10n.text("settings.launch_at_login", language: settings.language),
+                    isOn: Binding(
+                        get: { launchAtLogin.status == .enabled },
+                        set: launchAtLogin.setEnabled
+                    )
+                )
+                .disabled(launchAtLogin.status == .requiresApproval)
+                if launchAtLogin.status == .requiresApproval {
+                    HStack {
+                        Button(L10n.text("settings.approve_login", language: settings.language)) {
+                            SMAppService.openSystemSettingsLoginItems()
+                        }
+                        Button(L10n.text("settings.remove_login", language: settings.language)) {
+                            launchAtLogin.setEnabled(false)
+                        }
+                    }
+                }
+                if launchAtLogin.status == .notFound {
+                    Text(L10n.text("settings.login_unavailable", language: settings.language))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if launchAtLogin.updateFailed {
+                    Text(L10n.text("settings.login_failed", language: settings.language))
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
             }
 
             Section(L10n.text("settings.service.section", language: settings.language)) {
@@ -37,7 +71,7 @@ struct SettingsView: View {
                     Spacer()
                     TextField(
                         "",
-                        text: $settings.serverAddress,
+                        text: $serverAddress,
                         prompt: Text("https://img.example.com")
                     )
                         .labelsHidden()
@@ -46,7 +80,7 @@ struct SettingsView: View {
                 }
                 SecureField(
                     L10n.text("settings.connection_credential", language: settings.language),
-                    text: $settings.token
+                    text: $token
                 )
                     .textFieldStyle(.roundedBorder)
             }
@@ -76,14 +110,28 @@ struct SettingsView: View {
             HStack {
                 Spacer()
                 Button(L10n.text("settings.save", language: settings.language)) {
-                    controller.saveSettings()
+                    if controller.saveSettings(serverAddress: serverAddress, token: token) {
+                        loadConnection()
+                    }
                 }
                 .keyboardShortcut(.defaultAction)
             }
         }
         .formStyle(.grouped)
-        .frame(width: 500, height: 430)
+        .frame(width: 500, height: 480)
         .padding()
+        .onAppear {
+            loadConnection()
+            launchAtLogin.refresh()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            launchAtLogin.refresh()
+        }
+    }
+
+    private func loadConnection() {
+        serverAddress = settings.serverAddress
+        token = settings.token
     }
 }
 

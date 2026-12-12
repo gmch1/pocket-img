@@ -3,12 +3,18 @@
 "language.english" = "English";
 
 "menu.capture" = "截图（%@）";
+"menu.retry_link_copy" = "重新复制上传链接";
 "menu.check_updates" = "检查更新…";
 "menu.settings" = "设置…";
 "menu.quit" = "退出 PocketIMG Shot";
 
 "settings.general.section" = "通用";
 "settings.language" = "语言";
+"settings.launch_at_login" = "登录时自动启动";
+"settings.approve_login" = "前往系统设置允许…";
+"settings.remove_login" = "移除登录项";
+"settings.login_unavailable" = "macOS 找不到登录项。请将 PocketIMG Shot 放入“应用程序”后重新打开。";
+"settings.login_failed" = "无法更改登录项，请检查系统设置中的登录项。";
 "settings.service.section" = "PocketIMG 服务";
 "settings.server_address" = "服务器地址";
 "settings.server_address.help" = "局域网地址支持 HTTP。";
@@ -48,6 +54,7 @@
 "alert.capture_failed" = "无法生成截图";
 "alert.copy_failed" = "无法复制截图";
 "alert.pin_failed" = "无法创建贴图";
+"alert.link_copy_failed" = "截图已上传，但链接复制失败。";
 "alert.upload_failed" = "截图上传失败";
 "alert.screen_permission_title" = "需要屏幕录制权限";
 "alert.screen_permission_body" = "PocketIMG Shot 只截取静态画面，不采集音频。请在“系统设置 → 隐私与安全性 → 屏幕与系统音频录制”中允许本应用，然后重新打开。";

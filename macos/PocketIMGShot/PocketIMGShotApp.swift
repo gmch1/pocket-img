@@ -19,6 +19,13 @@ struct PocketIMGShotApp: App {
             }
             .disabled(!controller.canStartCapture)
 
+            if controller.hasPendingLink {
+                Button(L10n.text("menu.retry_link_copy", language: settings.language)) {
+                    controller.retryLinkCopy()
+                }
+                .disabled(!controller.canStartCapture)
+            }
+
             if !controller.statusMessage.isEmpty {
                 Divider()
                 Text(controller.statusMessage)

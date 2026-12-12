@@ -10,6 +10,7 @@
 		B00000000000000000000001 /* PocketIMGShotApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F00000000000000000000001 /* PocketIMGShotApp.swift */; };
 		B00000000000000000000002 /* AppController.swift in Sources */ = {isa = PBXBuildFile; fileRef = F00000000000000000000002 /* AppController.swift */; };
 		B00000000000000000000003 /* AppSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = F00000000000000000000003 /* AppSettings.swift */; };
+		B0000000000000000000001A /* LaunchAtLogin.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0000000000000000000001A /* LaunchAtLogin.swift */; };
 		B00000000000000000000005 /* GlobalHotKey.swift in Sources */ = {isa = PBXBuildFile; fileRef = F00000000000000000000005 /* GlobalHotKey.swift */; };
 		B00000000000000000000006 /* HotKeyRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = F00000000000000000000006 /* HotKeyRecorder.swift */; };
 		B00000000000000000000007 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F00000000000000000000007 /* SettingsView.swift */; };
@@ -35,6 +36,7 @@
 		B00000000000000000000205 /* Carbon.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F00000000000000000000205 /* Carbon.framework */; };
 		B00000000000000000000206 /* ImageIO.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F00000000000000000000206 /* ImageIO.framework */; };
 		B00000000000000000000207 /* CoreText.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F00000000000000000000207 /* CoreText.framework */; };
+		B0000000000000000000020B /* ServiceManagement.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F0000000000000000000020B /* ServiceManagement.framework */; };
 		B00000000000000000000208 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = P00000000000000000000001 /* Sparkle */; };
 		B00000000000000000000209 /* libwebp in Frameworks */ = {isa = PBXBuildFile; productRef = P00000000000000000000002 /* libwebp */; };
 /* End PBXBuildFile section */
@@ -53,6 +55,7 @@
 		F00000000000000000000001 /* PocketIMGShotApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PocketIMGShotApp.swift; sourceTree = "<group>"; };
 		F00000000000000000000002 /* AppController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppController.swift; sourceTree = "<group>"; };
 		F00000000000000000000003 /* AppSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSettings.swift; sourceTree = "<group>"; };
+		F0000000000000000000001A /* LaunchAtLogin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LaunchAtLogin.swift; sourceTree = "<group>"; };
 		F00000000000000000000005 /* GlobalHotKey.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlobalHotKey.swift; sourceTree = "<group>"; };
 		F00000000000000000000006 /* HotKeyRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HotKeyRecorder.swift; sourceTree = "<group>"; };
 		F00000000000000000000007 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
@@ -81,6 +84,7 @@
 		F00000000000000000000205 /* Carbon.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Carbon.framework; path = System/Library/Frameworks/Carbon.framework; sourceTree = SDKROOT; };
 		F00000000000000000000206 /* ImageIO.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = ImageIO.framework; path = System/Library/Frameworks/ImageIO.framework; sourceTree = SDKROOT; };
 		F00000000000000000000207 /* CoreText.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreText.framework; path = System/Library/Frameworks/CoreText.framework; sourceTree = SDKROOT; };
+		F0000000000000000000020B /* ServiceManagement.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = ServiceManagement.framework; path = System/Library/Frameworks/ServiceManagement.framework; sourceTree = SDKROOT; };
 		F00000000000000000000301 /* PocketIMGShot.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PocketIMGShot.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		F00000000000000000000302 /* PocketIMGShotTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PocketIMGShotTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -98,6 +102,7 @@
 				B00000000000000000000205 /* Carbon.framework in Frameworks */,
 				B00000000000000000000206 /* ImageIO.framework in Frameworks */,
 				B00000000000000000000207 /* CoreText.framework in Frameworks */,
+				B0000000000000000000020B /* ServiceManagement.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -127,6 +132,7 @@
 				F00000000000000000000001 /* PocketIMGShotApp.swift */,
 				F00000000000000000000002 /* AppController.swift */,
 				F00000000000000000000003 /* AppSettings.swift */,
+				F0000000000000000000001A /* LaunchAtLogin.swift */,
 				F00000000000000000000005 /* GlobalHotKey.swift */,
 				F00000000000000000000006 /* HotKeyRecorder.swift */,
 				F00000000000000000000007 /* SettingsView.swift */,
@@ -168,6 +174,7 @@
 				F00000000000000000000205 /* Carbon.framework */,
 				F00000000000000000000206 /* ImageIO.framework */,
 				F00000000000000000000207 /* CoreText.framework */,
+				F0000000000000000000020B /* ServiceManagement.framework */,
 			);
 			name = Frameworks;
 			sourceTree = "<group>";
@@ -293,6 +300,7 @@
 				B00000000000000000000001 /* PocketIMGShotApp.swift in Sources */,
 				B00000000000000000000002 /* AppController.swift in Sources */,
 				B00000000000000000000003 /* AppSettings.swift in Sources */,
+				B0000000000000000000001A /* LaunchAtLogin.swift in Sources */,
 				B00000000000000000000005 /* GlobalHotKey.swift in Sources */,
 				B00000000000000000000006 /* HotKeyRecorder.swift in Sources */,
 				B00000000000000000000007 /* SettingsView.swift in Sources */,
