@@ -353,8 +353,10 @@ export default function App() {
       let nextPrepared: Promise<File> | null = uploadable.length > 0 ? prepareJob(uploadable[0]) : null;
       for (let index = 0; index < uploadable.length; index++) {
         const { id } = uploadable[index];
+        const currentPrepared = nextPrepared ?? prepareJob(uploadable[index]);
+        nextPrepared = null;
         try {
-          const prepared = await nextPrepared!;
+          const prepared = await currentPrepared;
           // Pipeline precompression of the next file while uploading the current one.
           nextPrepared = index + 1 < uploadable.length ? prepareJob(uploadable[index + 1]) : null;
           updateTask(id, { state: "uploading", progress: 0 });
@@ -373,9 +375,6 @@ export default function App() {
           if (reason instanceof APIError && reason.status === 401) {
             expireSession();
             break;
-          }
-          if (index + 1 < uploadable.length && !nextPrepared) {
-            nextPrepared = prepareJob(uploadable[index + 1]);
           }
         }
       }

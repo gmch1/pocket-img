@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import CoreText
 import Foundation
@@ -56,7 +57,9 @@ enum ScreenshotRenderer {
             throw CaptureError.imageEncodingFailed
         }
 
-        let image: CGImage? = rgbaBuffer.withUnsafeMutableBytes { buffer in
+        var rendered = false
+        var localImage: CGImage?
+        rgbaBuffer.withUnsafeMutableBytes { buffer in
             guard let baseAddress = buffer.baseAddress,
                   let context = CGContext(
                     data: baseAddress,
@@ -68,7 +71,7 @@ enum ScreenshotRenderer {
                     bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue
                         | CGImageAlphaInfo.premultipliedLast.rawValue
                   ) else {
-                return nil
+                return
             }
 
             context.interpolationQuality = .high
@@ -94,7 +97,13 @@ enum ScreenshotRenderer {
                     outputHeight: CGFloat(outputHeight)
                 )
             }
-            return context.makeImage()
+            rendered = true
+            if output != .upload {
+                localImage = context.makeImage()
+            }
+        }
+        guard rendered else {
+            throw CaptureError.imageEncodingFailed
         }
 
         if output == .upload,
@@ -111,6 +120,27 @@ enum ScreenshotRenderer {
                 contentType: "image/webp",
                 displaySize: selection.size
             )
+        }
+        let image: CGImage?
+        if let localImage {
+            image = localImage
+        } else {
+            image = rgbaBuffer.withUnsafeMutableBytes { buffer in
+                guard let baseAddress = buffer.baseAddress,
+                      let context = CGContext(
+                        data: baseAddress,
+                        width: outputWidth,
+                        height: outputHeight,
+                        bitsPerComponent: 8,
+                        bytesPerRow: bytesPerRow,
+                        space: colorSpace,
+                        bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue
+                            | CGImageAlphaInfo.premultipliedLast.rawValue
+                      ) else {
+                    return nil
+                }
+                return context.makeImage()
+            }
         }
         guard let image else {
             throw CaptureError.imageEncodingFailed
@@ -190,18 +220,7 @@ enum ScreenshotRenderer {
                 return
             }
             let fontSize = max(8, annotation.resolvedStyleSize * min(scaleX, scaleY))
-            guard let baseFont = CTFontCreateUIFontForLanguage(.system, fontSize, nil) else {
-                return
-            }
-            let semiboldDescriptor = CTFontDescriptorCreateCopyWithAttributes(
-                CTFontCopyFontDescriptor(baseFont),
-                [
-                    kCTFontTraitsAttribute: [
-                        kCTFontWeightTrait: 0.3,
-                    ],
-                ] as CFDictionary
-            )
-            let font = CTFontCreateCopyWithAttributes(baseFont, fontSize, nil, semiboldDescriptor)
+            let font = NSFont.systemFont(ofSize: fontSize, weight: .semibold) as CTFont
             guard let attributed = CFAttributedStringCreate(
                 nil,
                 value as CFString,

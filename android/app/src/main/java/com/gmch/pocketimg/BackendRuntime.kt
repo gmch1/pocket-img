@@ -33,12 +33,15 @@ data class BackendSnapshot(
 
 object BackendRuntime {
     private val dataBytesLock = Any()
+    private val logTrimLock = Any()
     private const val MAX_RUNTIME_LOG_BYTES = 8L * 1024 * 1024
     private const val RETAINED_LOG_TAIL_BYTES = 256 * 1024
+    private const val LOG_TRIM_CHECK_INTERVAL_MILLIS = 10 * 60_000L
     @Volatile private var child: Process? = null
     @Volatile private var childPid: Int? = null
     @Volatile private var cachedDataBytes = 0L
     @Volatile private var cachedDataBytesAt = 0L
+    @Volatile private var lastLogTrimCheckAt = 0L
 
     @Synchronized
     fun start(context: Context): Result<Int> = runCatching {
@@ -160,8 +163,10 @@ object BackendRuntime {
         )
     }
 
-    fun isHealthyOwned(context: Context, expectedPid: Int, timeoutMillis: Int): Boolean =
-        ownedPid(context) == expectedPid && isHealthy(ServiceSettings.port(context), timeoutMillis)
+    fun isHealthyOwned(context: Context, expectedPid: Int, timeoutMillis: Int): Boolean {
+        trimLogIfOversized(ServiceSettings.logFile(context), throttled = true)
+        return ownedPid(context) == expectedPid && isHealthy(ServiceSettings.port(context), timeoutMillis)
+    }
 
     fun awaitOwnedProcessExit(expectedPid: Int): Int? {
         val process = synchronized(this) {
@@ -239,22 +244,28 @@ object BackendRuntime {
         return cachedDataBytes
     }
 
-    private fun trimLogIfOversized(log: File) {
-        runCatching {
-            if (!log.isFile || log.length() <= MAX_RUNTIME_LOG_BYTES) return
-            val retained = log.inputStream().use { input ->
-                val skip = (log.length() - RETAINED_LOG_TAIL_BYTES).coerceAtLeast(0)
-                var remaining = skip
-                while (remaining > 0) {
-                    val skipped = input.skip(remaining)
-                    if (skipped <= 0) break
-                    remaining -= skipped
+    private fun trimLogIfOversized(log: File, throttled: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (throttled && now - lastLogTrimCheckAt < LOG_TRIM_CHECK_INTERVAL_MILLIS) return
+        synchronized(logTrimLock) {
+            if (throttled && now - lastLogTrimCheckAt < LOG_TRIM_CHECK_INTERVAL_MILLIS) return
+            lastLogTrimCheckAt = now
+            runCatching {
+                if (!log.isFile || log.length() <= MAX_RUNTIME_LOG_BYTES) return
+                val retained = log.inputStream().use { input ->
+                    val skip = (log.length() - RETAINED_LOG_TAIL_BYTES).coerceAtLeast(0)
+                    var remaining = skip
+                    while (remaining > 0) {
+                        val skipped = input.skip(remaining)
+                        if (skipped <= 0) break
+                        remaining -= skipped
+                    }
+                    input.readBytes()
                 }
-                input.readBytes()
-            }
-            java.io.RandomAccessFile(log, "rw").use { raf ->
-                raf.setLength(0)
-                raf.write(retained)
+                java.io.RandomAccessFile(log, "rw").use { raf ->
+                    raf.setLength(0)
+                    raf.write(retained)
+                }
             }
         }
     }

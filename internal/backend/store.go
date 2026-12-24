@@ -123,9 +123,14 @@ func openStore(dataDir string) (*store, error) {
 		}
 	}
 
+	absDBPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("resolve sqlite path: %w", err)
+	}
 	readURI := (&url.URL{
 		Scheme:   "file",
-		Path:     filepath.ToSlash(dbPath),
+		Path:     filepath.ToSlash(absDBPath),
 		RawQuery: "_pragma=busy_timeout(5000)&_pragma=query_only(1)&_pragma=foreign_keys(1)",
 	}).String()
 	readDB, err := sql.Open("sqlite", readURI)

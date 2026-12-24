@@ -375,11 +375,9 @@ func (s *Server) publicBaseURL(r *http.Request) string {
 	} else {
 		host = strings.Trim(host, "[]")
 	}
-	scheme := "http"
-	if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
-		scheme = "https"
-	}
-	return scheme + "://" + net.JoinHostPort(host, strconv.Itoa(s.cfg.FNOS.ServicePort))
+	// The container's direct ServicePort serves plain HTTP; HTTPS requires
+	// configuring PIH_PUBLIC_BASE_URL for an external TLS reverse proxy.
+	return "http://" + net.JoinHostPort(host, strconv.Itoa(s.cfg.FNOS.ServicePort))
 }
 
 func (s *Server) responseForRequest(r *http.Request, record imageRecord) imageResponse {
