@@ -75,6 +75,10 @@ button:focus-visible, input:focus-visible, [role="button"]:focus-visible { outli
 .paste-line { display: flex; align-items: center; justify-content: center; gap: 6px; min-height: 38px; margin: 0 0 22px; color: var(--muted); font-size: 12px; }
 .paste-line kbd { min-width: 28px; padding: 3px 6px; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 6px; color: var(--ink); background: var(--surface); text-align: center; font-size: 11px; }
 .paste-line span:last-child { margin-left: 7px; }
+.paste-line__upload { padding: 3px 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); color: var(--ink); font-size: 12px; cursor: pointer; }
+.paste-line__upload:hover { border-color: var(--accent); color: var(--accent); }
+.gallery-shell--drag-over { outline: 2px dashed var(--accent); outline-offset: -10px; border-radius: 14px; }
+.user-row__disabled { margin-left: 6px; padding: 1px 6px; border-radius: 5px; background: color-mix(in srgb, var(--danger, #b8443e) 14%, transparent); color: var(--danger, #b8443e); font-size: 11px; }
 .image-timeline { position: relative; display: grid; gap: 28px; padding-left: 18px; transition: opacity 0.15s ease; }
 .image-timeline::before { position: absolute; top: 7px; bottom: 7px; left: 3px; width: 1px; background: var(--line); content: ""; }
 .image-timeline--loading { opacity: 0.55; }

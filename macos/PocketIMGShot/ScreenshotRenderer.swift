@@ -50,48 +50,60 @@ enum ScreenshotRenderer {
         let outputScale = min(1, sqrt(maxPixels / max(sourcePixels, 1)))
         let outputWidth = max(1, Int(CGFloat(cropped.width) * outputScale))
         let outputHeight = max(1, Int(CGFloat(cropped.height) * outputScale))
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(
-                data: nil,
+        let bytesPerRow = outputWidth * 4
+        var rgbaBuffer = [UInt8](repeating: 0, count: bytesPerRow * outputHeight)
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
+            throw CaptureError.imageEncodingFailed
+        }
+
+        let image: CGImage? = rgbaBuffer.withUnsafeMutableBytes { buffer in
+            guard let baseAddress = buffer.baseAddress,
+                  let context = CGContext(
+                    data: baseAddress,
+                    width: outputWidth,
+                    height: outputHeight,
+                    bitsPerComponent: 8,
+                    bytesPerRow: bytesPerRow,
+                    space: colorSpace,
+                    bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue
+                        | CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else {
+                return nil
+            }
+
+            context.interpolationQuality = .high
+            let outputRect = CGRect(
+                x: 0,
+                y: 0,
+                width: CGFloat(outputWidth),
+                height: CGFloat(outputHeight)
+            )
+            context.draw(cropped, in: outputRect)
+
+            let annotationScaleX = CGFloat(outputWidth) / selection.width
+            let annotationScaleY = CGFloat(outputHeight) / selection.height
+            context.setLineCap(.round)
+            context.setLineJoin(.round)
+            for annotation in annotations {
+                draw(
+                    annotation,
+                    in: context,
+                    selection: selection,
+                    scaleX: annotationScaleX,
+                    scaleY: annotationScaleY,
+                    outputHeight: CGFloat(outputHeight)
+                )
+            }
+            return context.makeImage()
+        }
+
+        if output == .upload,
+           let webP = encodeWebP(
+                rgbaPixels: rgbaBuffer,
                 width: outputWidth,
                 height: outputHeight,
-                bitsPerComponent: 8,
-                bytesPerRow: 0,
-                space: colorSpace,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-              ) else {
-            throw CaptureError.imageEncodingFailed
-        }
-
-        context.interpolationQuality = .high
-        let outputRect = CGRect(
-            x: 0,
-            y: 0,
-            width: CGFloat(outputWidth),
-            height: CGFloat(outputHeight)
-        )
-        context.draw(cropped, in: outputRect)
-
-        let annotationScaleX = CGFloat(outputWidth) / selection.width
-        let annotationScaleY = CGFloat(outputHeight) / selection.height
-        context.setLineCap(.round)
-        context.setLineJoin(.round)
-        for annotation in annotations {
-            draw(
-                annotation,
-                in: context,
-                selection: selection,
-                scaleX: annotationScaleX,
-                scaleY: annotationScaleY,
-                outputHeight: CGFloat(outputHeight)
-            )
-        }
-
-        guard let image = context.makeImage() else {
-            throw CaptureError.imageEncodingFailed
-        }
-        if output == .upload,
-           let webP = encodeWebP(image),
+                bytesPerRow: bytesPerRow
+           ),
            webP.count <= maxPayloadBytes {
             return UploadPayload(
                 data: webP,
@@ -99,6 +111,9 @@ enum ScreenshotRenderer {
                 contentType: "image/webp",
                 displaySize: selection.size
             )
+        }
+        guard let image else {
+            throw CaptureError.imageEncodingFailed
         }
         if let png = encode(image, type: .png, properties: [:]), png.count <= maxPayloadBytes {
             return UploadPayload(
@@ -175,22 +190,33 @@ enum ScreenshotRenderer {
                 return
             }
             let fontSize = max(8, annotation.resolvedStyleSize * min(scaleX, scaleY))
-            guard let font = CTFontCreateUIFontForLanguage(.system, fontSize, nil),
-                  let attributed = CFAttributedStringCreate(
-                    nil,
-                    value as CFString,
-                    [
-                        kCTFontAttributeName: font,
-                        kCTForegroundColorAttributeName: annotation.color.cgColor,
-                    ] as CFDictionary
-                  ) else {
+            guard let baseFont = CTFontCreateUIFontForLanguage(.system, fontSize, nil) else {
+                return
+            }
+            let semiboldDescriptor = CTFontDescriptorCreateCopyWithAttributes(
+                CTFontCopyFontDescriptor(baseFont),
+                [
+                    kCTFontTraitsAttribute: [
+                        kCTFontWeightTrait: 0.3,
+                    ],
+                ] as CFDictionary
+            )
+            let font = CTFontCreateCopyWithAttributes(baseFont, fontSize, nil, semiboldDescriptor)
+            guard let attributed = CFAttributedStringCreate(
+                nil,
+                value as CFString,
+                [
+                    kCTFontAttributeName: font,
+                    kCTForegroundColorAttributeName: annotation.color.cgColor,
+                ] as CFDictionary
+            ) else {
                 return
             }
             let line = CTLineCreateWithAttributedString(attributed)
             let origin = outputPoint(annotation.start)
             context.saveGState()
             context.textMatrix = .identity
-            context.textPosition = CGPoint(x: origin.x, y: origin.y - fontSize)
+            context.textPosition = CGPoint(x: origin.x, y: origin.y - CTFontGetAscent(font))
             CTLineDraw(line, context)
             context.restoreGState()
         }
@@ -215,53 +241,27 @@ enum ScreenshotRenderer {
         return data as Data
     }
 
-    private static func encodeWebP(_ image: CGImage) -> Data? {
-        guard image.width <= Int(Int32.max), image.height <= Int(Int32.max),
-              image.width <= Int(Int32.max) / 4 else {
+    private static func encodeWebP(
+        rgbaPixels: [UInt8],
+        width: Int,
+        height: Int,
+        bytesPerRow: Int
+    ) -> Data? {
+        guard width > 0, height > 0,
+              width <= Int(Int32.max), height <= Int(Int32.max),
+              width <= Int(Int32.max) / 4 else {
             return nil
         }
-
-        let bytesPerRow = image.width * 4
-        var pixels = [UInt8](repeating: 0, count: bytesPerRow * image.height)
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
-            return nil
-        }
-        let rendered = pixels.withUnsafeMutableBytes { buffer -> Bool in
-            guard let baseAddress = buffer.baseAddress,
-                  let context = CGContext(
-                      data: baseAddress,
-                      width: image.width,
-                      height: image.height,
-                      bitsPerComponent: 8,
-                      bytesPerRow: bytesPerRow,
-                      space: colorSpace,
-                      bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue
-                          | CGImageAlphaInfo.premultipliedLast.rawValue
-                  ) else {
-                return false
-            }
-            context.draw(
-                image,
-                in: CGRect(
-                    x: 0,
-                    y: 0,
-                    width: CGFloat(image.width),
-                    height: CGFloat(image.height)
-                )
-            )
-            return true
-        }
-        guard rendered else { return nil }
 
         var encodedBytes: UnsafeMutablePointer<UInt8>?
-        let encodedSize = pixels.withUnsafeBytes { buffer -> Int in
+        let encodedSize = rgbaPixels.withUnsafeBytes { buffer -> Int in
             guard let baseAddress = buffer.bindMemory(to: UInt8.self).baseAddress else {
                 return 0
             }
             return WebPEncodeRGBA(
                 baseAddress,
-                Int32(image.width),
-                Int32(image.height),
+                Int32(width),
+                Int32(height),
                 Int32(bytesPerRow),
                 Float(webPQuality * 100),
                 &encodedBytes

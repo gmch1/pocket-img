@@ -38,6 +38,42 @@ type credential struct {
 
 type principalContextKey struct{}
 
+type keyedMutex struct {
+	mu    sync.Mutex
+	locks map[string]*keyedMutexEntry
+}
+
+type keyedMutexEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+func newKeyedMutex() *keyedMutex {
+	return &keyedMutex{locks: make(map[string]*keyedMutexEntry)}
+}
+
+func (m *keyedMutex) lock(key string) func() {
+	m.mu.Lock()
+	entry := m.locks[key]
+	if entry == nil {
+		entry = &keyedMutexEntry{}
+		m.locks[key] = entry
+	}
+	entry.refs++
+	m.mu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		m.mu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(m.locks, key)
+		}
+		m.mu.Unlock()
+	}
+}
+
 type Server struct {
 	cfg            Config
 	store          *store
@@ -53,7 +89,9 @@ type Server struct {
 	galleryEvents  *galleryEvents
 	clientDownload *clientDownload
 	workerWG       sync.WaitGroup
-	thumbnailMu    sync.Mutex
+	imageLocks     *keyedMutex
+	freeMemMu      sync.Mutex
+	freeMemTimer   *time.Timer
 	closeOnce      sync.Once
 	closeErr       error
 }
@@ -163,7 +201,9 @@ func New(cfg Config) (*Server, error) {
 		rateLimits:     newRateLimiter(cfg.RateLimits),
 		galleryEvents:  newGalleryEvents(),
 		clientDownload: clientDownload,
+		imageLocks:     newKeyedMutex(),
 	}
+	server.cleanupTempDir(0)
 	legacyImages, err := server.store.hasLegacyImages(context.Background())
 	if err != nil {
 		server.Close()
@@ -284,10 +324,56 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
 		s.thumbnailStop()
+		s.freeMemMu.Lock()
+		if s.freeMemTimer != nil {
+			s.freeMemTimer.Stop()
+			s.freeMemTimer = nil
+		}
+		s.freeMemMu.Unlock()
 		s.workerWG.Wait()
 		s.closeErr = s.store.close()
 	})
 	return s.closeErr
+}
+
+// scheduleFreeOSMemory returns idle image-processing heap to the OS after a
+// brief quiet period instead of triggering synchronous STW pauses per upload.
+func (s *Server) scheduleFreeOSMemory() {
+	s.freeMemMu.Lock()
+	defer s.freeMemMu.Unlock()
+	if s.thumbnailCtx.Err() != nil {
+		return
+	}
+	if s.freeMemTimer != nil {
+		s.freeMemTimer.Reset(5 * time.Second)
+		return
+	}
+	s.freeMemTimer = time.AfterFunc(5*time.Second, func() {
+		if s.thumbnailCtx.Err() == nil {
+			debug.FreeOSMemory()
+		}
+	})
+}
+
+func (s *Server) cleanupTempDir(minAge time.Duration) {
+	tmpDir := filepath.Join(s.cfg.DataDir, "tmp")
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-minAge)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		if minAge > 0 {
+			info, err := entry.Info()
+			if err != nil || info.ModTime().After(cutoff) {
+				continue
+			}
+		}
+		_ = os.Remove(filepath.Join(tmpDir, entry.Name()))
+	}
 }
 
 func (s *Server) wakeThumbnailWorker() {
@@ -324,6 +410,7 @@ func (s *Server) runCleanupWorker() {
 			log.Printf("expired session cleanup failed: %v", err)
 		}
 		s.cleanupExpiredImages(now)
+		s.cleanupTempDir(time.Hour)
 		select {
 		case <-s.thumbnailCtx.Done():
 			return
@@ -348,12 +435,12 @@ func (s *Server) cleanupExpiredImages(now time.Time) {
 			if s.thumbnailCtx.Err() != nil {
 				return
 			}
-			s.thumbnailMu.Lock()
+			unlock := s.imageLocks.lock(record.ID)
 			err := s.processor.removeFiles(record.OwnerID, record.ID, record.Extension)
 			if err == nil {
 				err = s.store.deleteImage(s.thumbnailCtx, record.OwnerID, record.ID)
 			}
-			s.thumbnailMu.Unlock()
+			unlock()
 			if err != nil && s.thumbnailCtx.Err() == nil {
 				failed = true
 				log.Printf("expired image cleanup failed for %s: %v", record.ID, err)
@@ -393,14 +480,14 @@ func (s *Server) processPendingThumbnails() {
 }
 
 func (s *Server) processThumbnail(record imageRecord) {
-	s.thumbnailMu.Lock()
-	defer s.thumbnailMu.Unlock()
+	unlock := s.imageLocks.lock(record.ID)
+	defer unlock()
 	if s.thumbnailCtx.Err() != nil {
 		return
 	}
 
 	size, err := s.processor.generateThumbnail(record)
-	debug.FreeOSMemory()
+	s.scheduleFreeOSMemory()
 	if err != nil {
 		delay := time.Minute << min(record.ThumbnailAttempts, 6)
 		permanent, storeErr := s.store.recordThumbnailFailure(s.thumbnailCtx, record, time.Now().Add(delay))
@@ -621,6 +708,14 @@ func (s *Server) uploadImage(w http.ResponseWriter, r *http.Request) {
 		s.rateLimits.reject(w, now, "upload_hour", ownerID, "", "", retryAfter)
 		return
 	}
+	if hasHeadroom, err := s.store.hasQuotaHeadroom(r.Context(), ownerID); err != nil {
+		writeError(w, http.StatusInternalServerError, "check storage quota")
+		return
+	} else if !hasHeadroom {
+		writeError(w, http.StatusRequestEntityTooLarge, "storage quota exceeded")
+		return
+	}
+
 	select {
 	case s.queueSlots <- struct{}{}:
 		defer func() { <-s.queueSlots }()
@@ -632,8 +727,9 @@ func (s *Server) uploadImage(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxUploadBytes+(1<<20))
 	tempPath, err := s.receiveUpload(r)
 	if err != nil {
-		if errors.Is(err, errUploadTooLarge) {
-			writeError(w, http.StatusRequestEntityTooLarge, err.Error())
+		var maxBytesErr *http.MaxBytesError
+		if errors.Is(err, errUploadTooLarge) || errors.As(err, &maxBytesErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, errUploadTooLarge.Error())
 		} else {
 			writeError(w, http.StatusBadRequest, err.Error())
 		}
@@ -650,10 +746,7 @@ func (s *Server) uploadImage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	record, err := s.processor.process(tempPath, ownerID)
-	// Uploads are comparatively infrequent and image decoding creates a large,
-	// short-lived pixel buffer. Return that memory to the OS before the process
-	// becomes idle again instead of retaining the peak-sized Go heap.
-	debug.FreeOSMemory()
+	s.scheduleFreeOSMemory()
 	if err != nil {
 		switch {
 		case errors.Is(err, errImageTooLarge), errors.Is(err, errVideoTooLarge):
@@ -920,27 +1013,34 @@ func (s *Server) deleteImages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ownerID := authenticatedOwner(r)
-	s.thumbnailMu.Lock()
-	defer s.thumbnailMu.Unlock()
 	records, err := s.store.getImages(r.Context(), ownerID, ids)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "load images")
 		return
 	}
+	deletedCount := 0
+	var deleteErr error
 	for _, record := range records {
-		if err := s.processor.removeFiles(record.OwnerID, record.ID, record.Extension); err != nil {
-			writeError(w, http.StatusInternalServerError, "delete image files")
-			return
+		unlock := s.imageLocks.lock(record.ID)
+		err := s.processor.removeFiles(record.OwnerID, record.ID, record.Extension)
+		if err == nil {
+			err = s.store.deleteImage(r.Context(), record.OwnerID, record.ID)
 		}
+		unlock()
+		if err != nil {
+			deleteErr = errors.Join(deleteErr, err)
+			continue
+		}
+		deletedCount++
 	}
-	if err := s.store.deleteImages(r.Context(), ownerID, ids); err != nil {
-		writeError(w, http.StatusInternalServerError, "delete image metadata")
-		return
-	}
-	if len(records) > 0 {
+	if deletedCount > 0 {
 		s.galleryEvents.notify(ownerID)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"deleted": len(records)})
+	if deleteErr != nil {
+		writeError(w, http.StatusInternalServerError, "delete image files")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": deletedCount})
 }
 
 func (s *Server) serveFullImage(w http.ResponseWriter, r *http.Request) {
@@ -961,9 +1061,11 @@ func (s *Server) serveFullImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
-	if allowed, retryAfter := s.rateLimits.allowOriginal(now, record.OwnerID); !allowed {
-		s.rateLimits.reject(w, now, "original_hour", record.OwnerID, id, "", retryAfter)
-		return
+	if !isSubsequentRangeRequest(r) {
+		if allowed, retryAfter := s.rateLimits.allowOriginal(now, record.OwnerID); !allowed {
+			s.rateLimits.reject(w, now, "original_hour", record.OwnerID, id, "", retryAfter)
+			return
+		}
 	}
 	s.serveFile(w, r, s.processor.fullPath(record.OwnerID, id, extension), record.MediaType)
 }
@@ -1030,7 +1132,33 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	})
 }
 
+func isSubsequentRangeRequest(r *http.Request) bool {
+	header := strings.TrimSpace(r.Header.Get("Range"))
+	if !strings.HasPrefix(strings.ToLower(header), "bytes=") {
+		return false
+	}
+	spec := strings.TrimSpace(header[len("bytes="):])
+	if comma := strings.IndexByte(spec, ','); comma >= 0 {
+		spec = spec[:comma]
+	}
+	startText, _, found := strings.Cut(spec, "-")
+	if !found || startText == "" {
+		return false
+	}
+	start, err := strconv.ParseInt(strings.TrimSpace(startText), 10, 64)
+	return err == nil && start > 0
+}
+
 func sameOrigin(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+	default:
+		if fetchSite := r.Header.Get("Sec-Fetch-Site"); fetchSite != "" &&
+			!strings.EqualFold(fetchSite, "same-origin") &&
+			!strings.EqualFold(fetchSite, "none") {
+			return false
+		}
+	}
 	origin := r.Header.Get("Origin")
 	if origin == "" {
 		return true

@@ -97,7 +97,11 @@ export function AdminPanel({ onClose, onSessionExpired, onNotify }: AdminPanelPr
         <div className="user-list" aria-label="用户列表">
           {loading ? <div className="user-list__loading"><span className="spinner" /></div> : users.map((user) => (
             <div className="user-row" key={user.space_id}>
-              <div><strong>{user.space_id}</strong>{user.is_admin ? <span>管理员</span> : null}</div>
+              <div>
+                <strong>{user.space_id}</strong>
+                {user.is_admin ? <span>管理员</span> : null}
+                {!user.enabled ? <span className="user-row__disabled">已停用</span> : null}
+              </div>
               <small>{formatBytes(user.used_bytes)} / {formatBytes(user.quota_bytes)} · {user.image_count} 项 · {user.retention_days} 天</small>
             </div>
           ))}

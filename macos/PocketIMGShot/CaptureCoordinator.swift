@@ -302,7 +302,7 @@ final class CaptureCoordinator: NSObject, CaptureOverlayViewDelegate, NSWindowDe
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             MainActor.assumeIsolated {
                 guard let self, !self.finished, event.keyCode == 53 else { return event }
-                self.cancel()
+                self.handleEscapeKey()
                 return nil
             }
         }
@@ -319,12 +319,22 @@ final class CaptureCoordinator: NSObject, CaptureOverlayViewDelegate, NSWindowDe
                 Task { @MainActor [weak self] in
                     await Task.yield()
                     guard let self, !self.finished, self.sessionID == sessionID else { return }
-                    self.cancel()
+                    self.handleEscapeKey()
                 }
             }
         } catch {
             DiagnosticLog.record(error, phase: "register capture escape hotkey")
         }
+    }
+
+    private func handleEscapeKey() {
+        if let editingOverlay = windows
+            .compactMap({ $0.contentView as? CaptureOverlayView })
+            .first(where: \.isEditingText) {
+            editingOverlay.discardActiveTextEditing()
+            return
+        }
+        cancel()
     }
 
     func cancel(notify: Bool = true) {
@@ -430,39 +440,56 @@ final class CaptureCoordinator: NSObject, CaptureOverlayViewDelegate, NSWindowDe
             false,
             onScreenWindowsOnly: true
         )
-        var captured: [CapturedDisplay] = []
-
-        for screen in NSScreen.screens {
+        var targets: [(index: Int, screen: NSScreen, display: SCDisplay, width: Int, height: Int)] = []
+        for (index, screen) in NSScreen.screens.enumerated() {
             guard let displayID = screen.displayID,
                   let display = content.displays.first(where: { $0.displayID == displayID }) else {
                 continue
             }
-            let filter = SCContentFilter(
-                display: display,
-                excludingWindows: []
-            )
-            let configuration = SCStreamConfiguration()
             let captureSize = CaptureGeometry.capturePixelSize(
                 displayPointSize: CGSize(width: display.width, height: display.height),
                 backingScaleFactor: screen.backingScaleFactor
             )
-            configuration.width = Int(captureSize.width)
-            configuration.height = Int(captureSize.height)
-            configuration.pixelFormat = kCVPixelFormatType_32BGRA
-            configuration.showsCursor = false
-            configuration.capturesAudio = false
+            let width = Int(captureSize.width)
+            let height = Int(captureSize.height)
             DiagnosticLog.record(
                 "capture display points=\(display.width)x\(display.height) " +
                 "scale=\(screen.backingScaleFactor) " +
-                "output=\(configuration.width)x\(configuration.height)"
+                "output=\(width)x\(height)"
             )
-            let image = try await SCScreenshotManager.captureImage(
-                contentFilter: filter,
-                configuration: configuration
-            )
-            captured.append(CapturedDisplay(screen: screen, image: image))
+            targets.append((index, screen, display, width, height))
         }
-        return captured
+
+        let capturedByIndex = try await withThrowingTaskGroup(
+            of: (Int, CGImage).self,
+            returning: [Int: CGImage].self
+        ) { group in
+            for target in targets {
+                group.addTask {
+                    let filter = SCContentFilter(display: target.display, excludingWindows: [])
+                    let configuration = SCStreamConfiguration()
+                    configuration.width = target.width
+                    configuration.height = target.height
+                    configuration.pixelFormat = kCVPixelFormatType_32BGRA
+                    configuration.showsCursor = false
+                    configuration.capturesAudio = false
+                    let image = try await SCScreenshotManager.captureImage(
+                        contentFilter: filter,
+                        configuration: configuration
+                    )
+                    return (target.index, image)
+                }
+            }
+            var results: [Int: CGImage] = [:]
+            for try await (index, image) in group {
+                results[index] = image
+            }
+            return results
+        }
+
+        return targets.compactMap { target in
+            capturedByIndex[target.index].map { CapturedDisplay(screen: target.screen, image: $0) }
+        }
     }
 }
 

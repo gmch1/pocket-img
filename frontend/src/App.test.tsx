@@ -565,6 +565,49 @@ describe("App", () => {
     document.body.dispatchEvent(contextMenu);
 
     expect(contextMenu.defaultPrevented).toBe(true);
+
+    const input = document.createElement("input");
+    document.body.appendChild(input);
+    const inputMenu = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+    input.dispatchEvent(inputMenu);
+    input.remove();
+    expect(inputMenu.defaultPrevented).toBe(false);
+  });
+
+  test("preserves selection on visibilitychange background refresh and supports drag-and-drop upload", async () => {
+    let visibility: DocumentVisibilityState = "visible";
+    vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
+    vi.mocked(listImages).mockResolvedValue(gallery([image]));
+    vi.mocked(uploadImage).mockImplementation(async (_file, onProgress) => {
+      onProgress(100);
+      return image;
+    });
+
+    const { container } = render(<App />);
+    await screen.findByRole("button", { name: "复制媒体链接" });
+
+    vi.useFakeTimers();
+    const card = container.querySelector<HTMLElement>(".image-card")!;
+    fireEvent.pointerDown(card, { button: 0, clientX: 20, clientY: 20 });
+    act(() => vi.advanceTimersByTime(500));
+    fireEvent.pointerUp(card);
+    vi.useRealTimers();
+    expect(screen.getByText("已选 1 项")).toBeTruthy();
+
+    visibility = "hidden";
+    fireEvent(document, new Event("visibilitychange"));
+    visibility = "visible";
+    fireEvent(document, new Event("visibilitychange"));
+
+    await waitFor(() => expect(listImages).toHaveBeenCalledTimes(2));
+    expect(screen.getByText("已选 1 项")).toBeTruthy();
+
+    const droppedFile = new File(["png"], "drop.png", { type: "image/png" });
+    const galleryMain = container.querySelector("main.gallery-shell")!;
+    fireEvent.drop(galleryMain, {
+      dataTransfer: { types: ["Files"], files: [droppedFile] },
+    });
+    await waitFor(() => expect(uploadImage).toHaveBeenCalledOnce());
   });
 
   test("selects multiple images by dragging across blank gallery space", async () => {

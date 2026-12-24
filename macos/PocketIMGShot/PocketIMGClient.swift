@@ -2,7 +2,7 @@ import Foundation
 
 actor PocketIMGClient {
     static let availabilityTimeout: TimeInterval = 5
-    static let requestInactivityTimeout: TimeInterval = 15
+    static let requestInactivityTimeout: TimeInterval = 60
     static let resourceTimeout: TimeInterval = 300
 
     private struct UploadResponse: Decodable {
@@ -85,6 +85,7 @@ actor PocketIMGClient {
         )
         request.httpMethod = "POST"
         request.setValue("Bearer \(configuration.token)", forHTTPHeaderField: "Authorization")
+        request.setValue("1", forHTTPHeaderField: "X-PocketIMG-Request")
         let (data, rawResponse) = try await session.data(for: request)
         guard let response = rawResponse as? HTTPURLResponse else {
             throw PocketIMGClientError.invalidResponse
@@ -104,6 +105,7 @@ actor PocketIMGClient {
         request.httpMethod = "POST"
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("1", forHTTPHeaderField: "X-PocketIMG-Request")
 
         var body = Data()
         body.appendUTF8("--\(boundary)\r\n")
@@ -149,8 +151,12 @@ enum PocketIMGClientError: LocalizedError, AppLocalizedError {
         switch self {
         case .invalidResponse:
             return L10n.text("error.client.invalid_response", language: language)
-        case .requestFailed(let status, _):
-            return L10n.format("error.client.request_failed", language: language, status)
+        case .requestFailed(let status, let message):
+            let base = L10n.format("error.client.request_failed", language: language, status)
+            if let message = message?.trimmingCharacters(in: .whitespacesAndNewlines), !message.isEmpty {
+                return "\(base) (\(message))"
+            }
+            return base
         }
     }
 }

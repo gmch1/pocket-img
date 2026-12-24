@@ -3,16 +3,27 @@ package backend
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
 )
 
+const (
+	maxActiveSessionsPerOwner = 50
+	maxImageMetadataCache     = 4096
+)
+
 type store struct {
-	db *sql.DB
+	db         *sql.DB
+	readDB     *sql.DB
+	cacheMu    sync.RWMutex
+	imageCache map[string]imageRecord
 }
 
 func openStore(dataDir string) (*store, error) {
@@ -99,6 +110,7 @@ func openStore(dataDir string) (*store, error) {
 	}
 	for _, statement := range []string{
 		`CREATE INDEX IF NOT EXISTS images_owner_created_idx ON images(owner_id, created_at_ms DESC, id DESC)`,
+		`CREATE INDEX IF NOT EXISTS images_created_idx ON images(created_at_ms, id)`,
 		`CREATE INDEX IF NOT EXISTS sessions_expiry_idx ON sessions(expires_at_ms)`,
 		`CREATE INDEX IF NOT EXISTS sessions_owner_idx ON sessions(owner_id)`,
 		`CREATE INDEX IF NOT EXISTS images_thumbnail_queue_idx ON images(thumbnail_size, thumbnail_next_attempt_ms, created_at_ms)`,
@@ -111,7 +123,29 @@ func openStore(dataDir string) (*store, error) {
 		}
 	}
 
-	return &store{db: db}, nil
+	readURI := (&url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(dbPath),
+		RawQuery: "_pragma=busy_timeout(5000)&_pragma=query_only(1)&_pragma=foreign_keys(1)",
+	}).String()
+	readDB, err := sql.Open("sqlite", readURI)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	readDB.SetMaxOpenConns(4)
+	readDB.SetMaxIdleConns(4)
+	if err := readDB.Ping(); err != nil {
+		readDB.Close()
+		db.Close()
+		return nil, fmt.Errorf("initialize sqlite reader pool: %w", err)
+	}
+
+	return &store{
+		db:         db,
+		readDB:     readDB,
+		imageCache: make(map[string]imageRecord),
+	}, nil
 }
 
 func ensureColumn(db *sql.DB, table, column, migration string) error {
@@ -146,7 +180,58 @@ func ensureColumn(db *sql.DB, table, column, migration string) error {
 }
 
 func (s *store) close() error {
-	return s.db.Close()
+	return errors.Join(s.readDB.Close(), s.db.Close())
+}
+
+func (s *store) cacheImage(record imageRecord) {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	if len(s.imageCache) >= maxImageMetadataCache {
+		if _, exists := s.imageCache[record.ID]; !exists {
+			evicted := 0
+			for key := range s.imageCache {
+				delete(s.imageCache, key)
+				evicted++
+				if evicted >= maxImageMetadataCache/8 {
+					break
+				}
+			}
+		}
+	}
+	s.imageCache[record.ID] = record
+}
+
+func (s *store) evictImages(ids ...string) {
+	if len(ids) == 0 {
+		return
+	}
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	for _, id := range ids {
+		delete(s.imageCache, id)
+	}
+}
+
+func (s *store) clearImageCache() {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	clear(s.imageCache)
+}
+
+func (s *store) hasQuotaHeadroom(ctx context.Context, ownerID string) (bool, error) {
+	var quotaBytes, usedBytes int64
+	err := s.readDB.QueryRowContext(ctx, `SELECT users.quota_bytes,
+		COALESCE(SUM(images.byte_size + CASE WHEN images.thumbnail_size > 0 THEN images.thumbnail_size ELSE 0 END), 0)
+		FROM users LEFT JOIN images ON images.owner_id = users.id
+		WHERE users.id = ? AND users.enabled = 1
+		GROUP BY users.id`, ownerID).Scan(&quotaBytes, &usedBytes)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return usedBytes < quotaBytes, nil
 }
 
 func (s *store) insertImage(ctx context.Context, record imageRecord) error {
@@ -195,11 +280,12 @@ func (s *store) insertImageWithinQuota(ctx context.Context, record imageRecord) 
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}
+	s.cacheImage(record)
 	return true, nil
 }
 
 func (s *store) listPendingThumbnails(ctx context.Context, now time.Time, limit int) ([]imageRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT owner_id, id, extension, media_type, width, height,
+	rows, err := s.readDB.QueryContext(ctx, `SELECT owner_id, id, extension, media_type, width, height,
 		byte_size, thumbnail_size, animated, created_at_ms, thumbnail_attempts, thumbnail_next_attempt_ms FROM images
 		WHERE thumbnail_size = 0 AND thumbnail_next_attempt_ms <= ?
 		ORDER BY thumbnail_next_attempt_ms, created_at_ms, id LIMIT ?`, now.UnixMilli(), limit)
@@ -267,6 +353,7 @@ func (s *store) commitThumbnailWithinQuota(ctx context.Context, ownerID, id stri
 	if err := tx.Commit(); err != nil {
 		return thumbnailMissing, err
 	}
+	s.evictImages(id)
 	return result, nil
 }
 
@@ -303,7 +390,7 @@ func (s *store) listImages(ctx context.Context, ownerID string, sinceMilli int64
 	query += ` ORDER BY created_at_ms DESC, id DESC LIMIT ?`
 	args = append(args, limit)
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.readDB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -330,7 +417,7 @@ func (s *store) listAllImagesForOwner(ctx context.Context, ownerID string) ([]im
 
 func (s *store) account(ctx context.Context, ownerID string) (accountRecord, bool, error) {
 	var record accountRecord
-	err := s.db.QueryRowContext(ctx, `SELECT users.id, users.display_name, users.is_admin, users.quota_bytes,
+	err := s.readDB.QueryRowContext(ctx, `SELECT users.id, users.display_name, users.is_admin, users.quota_bytes,
 		COALESCE(SUM(images.byte_size + CASE WHEN images.thumbnail_size > 0 THEN images.thumbnail_size ELSE 0 END), 0),
 		COUNT(images.id), users.retention_days, users.enabled, users.created_at_ms
 		FROM users LEFT JOIN images ON images.owner_id = users.id
@@ -346,7 +433,7 @@ func (s *store) account(ctx context.Context, ownerID string) (accountRecord, boo
 }
 
 func (s *store) listAccounts(ctx context.Context) ([]accountRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT users.id, users.display_name, users.is_admin, users.quota_bytes,
+	rows, err := s.readDB.QueryContext(ctx, `SELECT users.id, users.display_name, users.is_admin, users.quota_bytes,
 		COALESCE(SUM(images.byte_size + CASE WHEN images.thumbnail_size > 0 THEN images.thumbnail_size ELSE 0 END), 0),
 		COUNT(images.id), users.retention_days, users.enabled, users.created_at_ms
 		FROM users LEFT JOIN images ON images.owner_id = users.id
@@ -484,7 +571,7 @@ func (s *store) revokeAccountCredential(ctx context.Context, ownerID string) (bo
 
 func (s *store) accountHasCredential(ctx context.Context, ownerID string) (bool, error) {
 	var configured bool
-	err := s.db.QueryRowContext(ctx, `SELECT token_fingerprint IS NOT NULL
+	err := s.readDB.QueryRowContext(ctx, `SELECT token_fingerprint IS NOT NULL
 		FROM users WHERE id = ? AND enabled = 1`, ownerID).Scan(&configured)
 	if err == sql.ErrNoRows {
 		return false, nil
@@ -495,7 +582,7 @@ func (s *store) accountHasCredential(ctx context.Context, ownerID string) (bool,
 func (s *store) credentialByFingerprint(ctx context.Context, fingerprint []byte) (credential, bool, error) {
 	var result credential
 	var stored []byte
-	err := s.db.QueryRowContext(ctx, `SELECT id, token_fingerprint FROM users
+	err := s.readDB.QueryRowContext(ctx, `SELECT id, token_fingerprint FROM users
 		WHERE token_fingerprint = ? AND enabled = 1`, fingerprint).Scan(&result.ownerID, &stored)
 	if err == sql.ErrNoRows {
 		return credential{}, false, nil
@@ -520,7 +607,7 @@ func (s *store) getImages(ctx context.Context, ownerID string, ids []string) ([]
 	for _, id := range ids {
 		args = append(args, id)
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT owner_id, id, extension, media_type, width, height,
+	rows, err := s.readDB.QueryContext(ctx, `SELECT owner_id, id, extension, media_type, width, height,
 		byte_size, thumbnail_size, animated, created_at_ms FROM images
 		WHERE owner_id = ? AND id IN (`+placeholders+`)`, args...)
 	if err != nil {
@@ -544,8 +631,15 @@ func (s *store) getImages(ctx context.Context, ownerID string, ids []string) ([]
 }
 
 func (s *store) getImageByID(ctx context.Context, id string) (imageRecord, bool, error) {
+	s.cacheMu.RLock()
+	if cached, ok := s.imageCache[id]; ok {
+		s.cacheMu.RUnlock()
+		return cached, true, nil
+	}
+	s.cacheMu.RUnlock()
+
 	var record imageRecord
-	err := s.db.QueryRowContext(ctx, `SELECT owner_id, id, extension, media_type, width, height,
+	err := s.readDB.QueryRowContext(ctx, `SELECT owner_id, id, extension, media_type, width, height,
 		byte_size, thumbnail_size, animated, created_at_ms FROM images WHERE id = ?`, id).Scan(
 		&record.OwnerID, &record.ID, &record.Extension, &record.MediaType, &record.Width,
 		&record.Height, &record.ByteSize, &record.ThumbnailSize, &record.Animated, &record.CreatedAtMilli,
@@ -553,7 +647,11 @@ func (s *store) getImageByID(ctx context.Context, id string) (imageRecord, bool,
 	if err == sql.ErrNoRows {
 		return imageRecord{}, false, nil
 	}
-	return record, err == nil, err
+	if err != nil {
+		return imageRecord{}, false, err
+	}
+	s.cacheImage(record)
+	return record, true, nil
 }
 
 func (s *store) deleteImages(ctx context.Context, ownerID string, ids []string) error {
@@ -567,16 +665,22 @@ func (s *store) deleteImages(ctx context.Context, ownerID string, ids []string) 
 		args = append(args, id)
 	}
 	_, err := s.db.ExecContext(ctx, `DELETE FROM images WHERE owner_id = ? AND id IN (`+placeholders+`)`, args...)
+	if err == nil {
+		s.evictImages(ids...)
+	}
 	return err
 }
 
 func (s *store) deleteImage(ctx context.Context, ownerID, id string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM images WHERE owner_id = ? AND id = ?`, ownerID, id)
+	if err == nil {
+		s.evictImages(id)
+	}
 	return err
 }
 
 func (s *store) listExpiredImages(ctx context.Context, now time.Time, limit int) ([]imageRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT images.owner_id, images.id, images.extension, images.media_type,
+	rows, err := s.readDB.QueryContext(ctx, `SELECT images.owner_id, images.id, images.extension, images.media_type,
 		images.width, images.height, images.byte_size, images.thumbnail_size, images.animated, images.created_at_ms
 		FROM images JOIN users ON users.id = images.owner_id
 		WHERE users.retention_days > 0
@@ -618,6 +722,13 @@ func (s *store) createSession(ctx context.Context, ownerID string, hash, fingerp
 			return err
 		}
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sessions
+		WHERE owner_id = ? AND token_hash NOT IN (
+			SELECT token_hash FROM sessions WHERE owner_id = ?
+			ORDER BY expires_at_ms DESC LIMIT ?
+		)`, ownerID, ownerID, maxActiveSessionsPerOwner); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -628,7 +739,7 @@ func (s *store) sessionOwner(ctx context.Context, hash []byte, now time.Time) (s
 
 func (s *store) sessionPrincipal(ctx context.Context, hash []byte, now time.Time) (principal, bool, error) {
 	var value principal
-	err := s.db.QueryRowContext(ctx, `SELECT sessions.owner_id,
+	err := s.readDB.QueryRowContext(ctx, `SELECT sessions.owner_id,
 		CASE WHEN users.identity_provider = '' THEN users.is_admin ELSE 0 END
 		FROM sessions JOIN users ON users.id = sessions.owner_id
 		WHERE sessions.token_hash = ?
@@ -675,6 +786,7 @@ func (s *store) adoptLegacyOwner(ctx context.Context, ownerID string) (bool, err
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}
+	s.clearImageCache()
 	return true, nil
 }
 

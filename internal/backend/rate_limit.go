@@ -12,7 +12,10 @@ import (
 	"time"
 )
 
-const clientIPHeader = "X-PocketIMG-Client-IP"
+const (
+	clientIPHeader        = "X-PocketIMG-Client-IP"
+	maxRateLimiterEntries = 50_000
+)
 
 type windowRule struct {
 	key    string
@@ -39,36 +42,53 @@ func (limiter *slidingWindowLimiter) allow(now time.Time, rules ...windowRule) (
 	limiter.mu.Lock()
 	defer limiter.mu.Unlock()
 
-	limiter.cleanup(now)
+	limiter.cleanup(now, false)
 	retryAfter := time.Duration(0)
-	resolved := make([]*eventWindow, 0, len(rules))
-	for _, rule := range rules {
+	resolved := make([]*eventWindow, len(rules))
+	for index, rule := range rules {
 		window := limiter.windows[rule.key]
-		if window == nil {
-			window = &eventWindow{window: rule.window}
-			limiter.windows[rule.key] = window
-		}
-		window.events = trimEvents(window.events, now.Add(-rule.window))
-		resolved = append(resolved, window)
-		if len(window.events) < rule.limit {
-			continue
-		}
-		candidate := window.events[0].Add(rule.window).Sub(now)
-		if candidate > retryAfter {
-			retryAfter = candidate
+		if window != nil {
+			window.events = trimEvents(window.events, now.Add(-rule.window))
+			resolved[index] = window
+			if len(window.events) >= rule.limit {
+				candidate := window.events[0].Add(rule.window).Sub(now)
+				if candidate > retryAfter {
+					retryAfter = candidate
+				}
+			}
+		} else if rule.limit <= 0 {
+			if rule.window > retryAfter {
+				retryAfter = rule.window
+			}
 		}
 	}
 	if retryAfter > 0 {
 		return false, retryAfter
 	}
-	for _, window := range resolved {
+	for index, rule := range rules {
+		window := resolved[index]
+		if window == nil {
+			if len(limiter.windows) >= maxRateLimiterEntries {
+				limiter.cleanup(now, true)
+				if len(limiter.windows) >= maxRateLimiterEntries {
+					for key := range limiter.windows {
+						delete(limiter.windows, key)
+						if len(limiter.windows) < maxRateLimiterEntries {
+							break
+						}
+					}
+				}
+			}
+			window = &eventWindow{window: rule.window}
+			limiter.windows[rule.key] = window
+		}
 		window.events = append(window.events, now)
 	}
 	return true, 0
 }
 
-func (limiter *slidingWindowLimiter) cleanup(now time.Time) {
-	if !limiter.lastCleanup.IsZero() && now.Sub(limiter.lastCleanup) < time.Minute {
+func (limiter *slidingWindowLimiter) cleanup(now time.Time, force bool) {
+	if !force && !limiter.lastCleanup.IsZero() && now.Sub(limiter.lastCleanup) < time.Minute {
 		return
 	}
 	for key, window := range limiter.windows {
@@ -121,13 +141,21 @@ func (limiter *tokenBucketLimiter) allow(now time.Time, rules ...tokenBucketRule
 	limiter.mu.Lock()
 	defer limiter.mu.Unlock()
 
-	if limiter.lastCleanup.IsZero() || now.Sub(limiter.lastCleanup) >= 10*time.Minute {
+	if limiter.lastCleanup.IsZero() || now.Sub(limiter.lastCleanup) >= 10*time.Minute || len(limiter.buckets) >= maxRateLimiterEntries {
 		for key, bucket := range limiter.buckets {
 			if now.Sub(bucket.lastSeen) >= time.Hour {
 				delete(limiter.buckets, key)
 			}
 		}
 		limiter.lastCleanup = now
+		if len(limiter.buckets) >= maxRateLimiterEntries {
+			for key := range limiter.buckets {
+				delete(limiter.buckets, key)
+				if len(limiter.buckets) < maxRateLimiterEntries-maxRateLimiterEntries/8 {
+					break
+				}
+			}
+		}
 	}
 
 	resolved := make([]tokenBucket, len(rules))

@@ -58,6 +58,24 @@ func TestInspectMP4ValidatesH264VideoStructure(t *testing.T) {
 	if _, recognized, err := inspectMP4(imagePath); err != nil || recognized {
 		t.Fatalf("file name was trusted as MP4: recognized=%v err=%v", recognized, err)
 	}
+
+	// Verify 90-degree tkhd rotation swaps reported display width and height.
+	rotated := append([]byte(nil), content...)
+	tkhdPos := bytes.Index(rotated, []byte("tkhd"))
+	if tkhdPos < 0 {
+		t.Fatal("tkhd box missing in fixture")
+	}
+	// tkhd payload starts at tkhdPos+4; matrix[9] starts at payload+40.
+	matrixStart := tkhdPos + 4 + 40
+	binary.BigEndian.PutUint32(rotated[matrixStart:matrixStart+4], 0)
+	binary.BigEndian.PutUint32(rotated[matrixStart+4:matrixStart+8], 1<<16)
+	binary.BigEndian.PutUint32(rotated[matrixStart+12:matrixStart+16], 0xffff0000)
+	binary.BigEndian.PutUint32(rotated[matrixStart+16:matrixStart+20], 0)
+	rotatedPath := writeTestMedia(t, "portrait.mp4", rotated)
+	rotatedInfo, recognized, err := inspectMP4(rotatedPath)
+	if err != nil || !recognized || rotatedInfo.width != 720 || rotatedInfo.height != 1280 {
+		t.Fatalf("unexpected rotated MP4 inspection: recognized=%v info=%#v err=%v", recognized, rotatedInfo, err)
+	}
 }
 
 func TestInspectMP4RejectsMalformedOrUnsupportedTracks(t *testing.T) {

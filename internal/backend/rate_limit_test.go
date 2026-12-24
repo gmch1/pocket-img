@@ -185,6 +185,17 @@ func TestPublicImageLimitUsesOwningSpace(t *testing.T) {
 
 	assertStatus(t, getRequest(t, backend.http.URL+aliceImage.URL), http.StatusOK)
 	assertRateLimited(t, getRequest(t, backend.http.URL+aliceImage.URL))
+	// Subsequent HTTP Range chunks should not be blocked by the initial-view quota.
+	rangeReq, err := http.NewRequest(http.MethodGet, backend.http.URL+aliceImage.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rangeReq.Header.Set("Range", "bytes=1-4")
+	rangeResp, err := http.DefaultClient.Do(rangeReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertStatus(t, rangeResp, http.StatusPartialContent)
 	assertStatus(t, getRequest(t, backend.http.URL+bobImage.URL), http.StatusOK)
 }
 

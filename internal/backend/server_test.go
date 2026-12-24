@@ -1128,3 +1128,38 @@ func makeGIF(t *testing.T) []byte {
 	}
 	return output.Bytes()
 }
+
+func TestStartupCleansStaleTempFilesAndCapsActiveSessions(t *testing.T) {
+	dataDir := t.TempDir()
+	tmpDir := filepath.Join(dataDir, "tmp")
+	if err := os.MkdirAll(tmpDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	staleFile := filepath.Join(tmpDir, "upload-orphaned")
+	if err := os.WriteFile(staleFile, []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := testConfig(dataDir, map[string]string{"alice": testToken})
+	cfg.RateLimits = permissiveRateLimits()
+	backend := newTestBackendWithConfig(t, cfg)
+
+	if _, err := os.Stat(staleFile); !os.IsNotExist(err) {
+		t.Fatalf("expected stale tmp file to be removed on startup, err=%v", err)
+	}
+
+	// Create more than maxActiveSessionsPerOwner distinct sessions and verify cap.
+	for index := range maxActiveSessionsPerOwner + 5 {
+		client := newCookieClient(t)
+		if status := loginStatus(t, backend.http.URL, client, testToken); status != http.StatusNoContent {
+			t.Fatalf("login %d status=%d", index, status)
+		}
+	}
+	var sessionCount int
+	if err := backend.server.store.readDB.QueryRow(`SELECT COUNT(*) FROM sessions WHERE owner_id = 'alice'`).Scan(&sessionCount); err != nil {
+		t.Fatal(err)
+	}
+	if sessionCount != maxActiveSessionsPerOwner {
+		t.Fatalf("active session count=%d expected=%d", sessionCount, maxActiveSessionsPerOwner)
+	}
+}

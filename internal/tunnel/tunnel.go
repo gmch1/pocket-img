@@ -251,6 +251,10 @@ func keepAlive(ctx context.Context, client *ssh.Client) error {
 	}
 }
 
+type closeWriter interface {
+	CloseWrite() error
+}
+
 func forwardConnection(ctx context.Context, remote net.Conn, localAddress string) {
 	defer remote.Close()
 	local, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", localAddress)
@@ -262,15 +266,26 @@ func forwardConnection(ctx context.Context, remote net.Conn, localAddress string
 	done := make(chan struct{}, 2)
 	go func() {
 		_, _ = io.Copy(local, remote)
+		if cw, ok := local.(closeWriter); ok {
+			_ = cw.CloseWrite()
+		}
 		done <- struct{}{}
 	}()
 	go func() {
 		_, _ = io.Copy(remote, local)
+		if cw, ok := remote.(closeWriter); ok {
+			_ = cw.CloseWrite()
+		}
 		done <- struct{}{}
 	}()
-	select {
-	case <-ctx.Done():
-	case <-done:
+	completed := 0
+	for completed < 2 {
+		select {
+		case <-ctx.Done():
+			return
+		case <-done:
+			completed++
+		}
 	}
 }
 

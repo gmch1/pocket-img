@@ -182,7 +182,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         case textScale
     }
 
-    private struct AnnotationHit {
+    private struct AnnotationHit: Equatable {
         let index: Int
         let resizeHandle: AnnotationResizeHandle?
     }
@@ -200,8 +200,14 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         }
     }
     var screenshot: CGImage? {
-        didSet { needsDisplay = true }
+        didSet {
+            cachedScreenshotImage = nil
+            cachedScreenshotPixelData = screenshot?.dataProvider?.data
+            needsDisplay = true
+        }
     }
+    private var cachedScreenshotImage: NSImage?
+    private var cachedScreenshotPixelData: CFData?
     var uploadEnabled = true {
         didSet { needsDisplay = true }
     }
@@ -593,6 +599,11 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     }
 
     var isSelecting: Bool { mode == .selecting && !isFinishing }
+    var isEditingText: Bool { textEditor != nil }
+
+    func discardActiveTextEditing() {
+        discardTextEditing()
+    }
 
     @discardableResult
     func copySampledColor(to pasteboard: NSPasteboard) -> Bool {
@@ -661,17 +672,23 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         let point = constrained(convert(event.locationInWindow, from: nil))
         switch mode {
         case .selecting:
-            hoverPoint = point
-            needsDisplay = true
+            if hoverPoint != point {
+                hoverPoint = point
+                needsDisplay = true
+            }
         case .editing:
-            hoveredSelectionResizeHandle = selection.flatMap {
+            let nextHandle = selection.flatMap {
                 selectionResizeHandle(at: point, in: $0)
             }
-            hoveredAnnotationHit = hoveredSelectionResizeHandle == nil
+            let nextHit = nextHandle == nil
                 ? editableAnnotationHit(at: point)
                 : nil
-            window?.invalidateCursorRects(for: self)
-            needsDisplay = true
+            if nextHandle != hoveredSelectionResizeHandle || nextHit != hoveredAnnotationHit {
+                hoveredSelectionResizeHandle = nextHandle
+                hoveredAnnotationHit = nextHit
+                window?.invalidateCursorRects(for: self)
+                needsDisplay = true
+            }
         }
     }
 
@@ -702,7 +719,14 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
             return
         }
 
-        let originalImage = NSImage(cgImage: screenshot, size: bounds.size)
+        let originalImage: NSImage
+        if let cached = cachedScreenshotImage, cached.size == bounds.size {
+            originalImage = cached
+        } else {
+            let created = NSImage(cgImage: screenshot, size: bounds.size)
+            cachedScreenshotImage = created
+            originalImage = created
+        }
         drawImage(originalImage, interpolation: .none)
 
         NSColor.black.withAlphaComponent(0.42).setFill()
@@ -785,7 +809,8 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
         case .rectangle:
             path.appendRect(annotation.rect)
         case .arrow:
-            appendArrow(to: path, from: annotation.start, to: annotation.end, headLength: 14)
+            let headLength = max(14, annotation.resolvedStyleSize * 4)
+            appendArrow(to: path, from: annotation.start, to: annotation.end, headLength: headLength)
         case .text:
             return
         }
@@ -1245,6 +1270,25 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     }
 
     private func sampleRGB(screenshot: CGImage, x: Int, y: Int) -> (Int, Int, Int)? {
+        if let pixelData = cachedScreenshotPixelData ?? screenshot.dataProvider?.data,
+           screenshot.bitsPerComponent == 8,
+           screenshot.bitsPerPixel == 32,
+           let bytes = CFDataGetBytePtr(pixelData) {
+            let offset = y * screenshot.bytesPerRow + x * 4
+            if offset >= 0 && offset + 3 < CFDataGetLength(pixelData) {
+                let byteOrder = screenshot.bitmapInfo.intersection(.byteOrderMask)
+                let alphaInfo = screenshot.alphaInfo
+                if byteOrder == .byteOrder32Little &&
+                    (alphaInfo == .premultipliedFirst || alphaInfo == .first || alphaInfo == .noneSkipFirst) {
+                    // Standard ScreenCaptureKit kCVPixelFormatType_32BGRA layout in memory: B, G, R, A.
+                    return (Int(bytes[offset + 2]), Int(bytes[offset + 1]), Int(bytes[offset]))
+                }
+                if (byteOrder == .byteOrder32Big || byteOrder.rawValue == 0) &&
+                    (alphaInfo == .premultipliedLast || alphaInfo == .last || alphaInfo == .noneSkipLast) {
+                    return (Int(bytes[offset]), Int(bytes[offset + 1]), Int(bytes[offset + 2]))
+                }
+            }
+        }
         guard let pixel = screenshot.cropping(to: CGRect(x: x, y: y, width: 1, height: 1)),
               let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
             return nil

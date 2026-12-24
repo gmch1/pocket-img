@@ -59,7 +59,7 @@ export interface CreatedUser {
   token: string;
 }
 
-export type UploadState = "queued" | "optimizing" | "uploading" | "processing";
+export type UploadState = "queued" | "optimizing" | "uploading" | "processing" | "done";
 
 export interface UploadTask {
   id: string;

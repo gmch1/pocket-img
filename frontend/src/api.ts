@@ -56,12 +56,17 @@ export async function listImages(range: GalleryRange, signal?: AbortSignal): Pro
   return (await response.json()) as GalleryResponse;
 }
 
-export function subscribeGalleryChanges(onChange: () => void): () => void {
+export function subscribeGalleryChanges(onChange: () => void, onClosed?: () => void): () => void {
   if (typeof EventSource === "undefined") return () => undefined;
   const source = new EventSource(appURL("api/images/events"), { withCredentials: true });
+  const handleError = () => {
+    if (source.readyState === EventSource.CLOSED) onClosed?.();
+  };
   source.addEventListener("gallery", onChange);
+  source.addEventListener("error", handleError);
   return () => {
     source.removeEventListener("gallery", onChange);
+    source.removeEventListener("error", handleError);
     source.close();
   };
 }

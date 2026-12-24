@@ -48,15 +48,17 @@ func TestHandlerDoesNotMaskReservedBackendPaths(t *testing.T) {
 
 func TestHandlerInjectsGatewayBasePath(t *testing.T) {
 	handler := fixtureHandler()
-	request := httptest.NewRequest(http.MethodGet, "http://backend/", nil)
-	request = WithBasePath(request, "/app/pocket-img")
-	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, request)
-	if response.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
-	}
-	if !strings.Contains(response.Body.String(), `<base href="/app/pocket-img/" />`) {
-		t.Fatalf("gateway base path was not injected: %s", response.Body.String())
+	for _, target := range []string{"http://backend/", "http://backend/index.html"} {
+		request := httptest.NewRequest(http.MethodGet, target, nil)
+		request = WithBasePath(request, "/app/pocket-img")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusOK {
+			t.Fatalf("target=%s status=%d body=%s", target, response.Code, response.Body.String())
+		}
+		if !strings.Contains(response.Body.String(), `<base href="/app/pocket-img/" />`) {
+			t.Fatalf("target=%s gateway base path was not injected: %s", target, response.Body.String())
+		}
 	}
 }
 

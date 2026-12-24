@@ -47,7 +47,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if cleanPath == "" {
+	if cleanPath == "" || cleanPath == "index.html" {
 		h.serveIndex(w, r)
 		return
 	}
@@ -56,9 +56,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveIndex(w, r)
 		return
 	}
-	if cleanPath == "index.html" {
-		w.Header().Set("Cache-Control", "no-cache")
-	} else if strings.HasPrefix(cleanPath, "assets/") {
+	if strings.HasPrefix(cleanPath, "assets/") {
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	}
 	cloned := r.Clone(r.Context())

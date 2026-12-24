@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { APIError, absoluteImageURL, createSession, deleteImages, deleteSession, getClientSetup, listImages, subscribeGalleryChanges, uploadImage } from "./api";
 import { copyText } from "./clipboard";
 import { prepareImageForUpload } from "./image-compression";
@@ -14,10 +14,14 @@ import type { AccountInfo, ClientSetup, GalleryRange, ImageItem, UploadTask } fr
 type AuthState = "checking" | "required" | "authenticated";
 type Toast = { id: number; message: string; error: boolean };
 type SelectionBox = { left: number; top: number; width: number; height: number };
+type CachedCardRect = { id: string; left: number; top: number; right: number; bottom: number };
 type MarqueeGesture = {
   pointerId: number;
   originX: number;
   originY: number;
+  originScrollX: number;
+  originScrollY: number;
+  cardRects: CachedCardRect[];
   initialSelection: Set<string>;
   additive: boolean;
   active: boolean;
@@ -55,9 +59,18 @@ interface TimelineGroup {
   images: ImageItem[];
 }
 
-function isSupportedPastedMedia(type: string): boolean {
+const SUPPORTED_EXTENSIONS = /\.(png|jpe?g|gif|webp|mp4)$/i;
+const IS_APPLE_PLATFORM = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+
+function isSupportedPastedMedia(type: string, fileName = ""): boolean {
   const normalized = type.toLowerCase();
-  return normalized.startsWith("image/") || normalized === "video/mp4";
+  if (normalized.startsWith("image/") || normalized === "video/mp4") return true;
+  return normalized === "" && SUPPORTED_EXTENSIONS.test(fileName);
+}
+
+function isMP4File(file: File): boolean {
+  const normalized = file.type.toLowerCase();
+  return normalized === "video/mp4" || (normalized === "" && /\.mp4$/i.test(file.name));
 }
 
 function timelineDateLabel(createdAt: Date): string {
@@ -95,7 +108,7 @@ function selectionBoxBetween(originX: number, originY: number, currentX: number,
   };
 }
 
-function intersectsSelectionBox(rect: DOMRect, box: SelectionBox): boolean {
+function intersectsSelectionBox(rect: { left: number; top: number; right: number; bottom: number }, box: SelectionBox): boolean {
   return rect.right > box.left
     && rect.left < box.left + box.width
     && rect.bottom > box.top
@@ -128,15 +141,17 @@ export default function App() {
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [selectionBox, setSelectionBox] = useState<SelectionBox | null>(null);
   const [uploadTasks, setUploadTasks] = useState<UploadTask[]>([]);
+  const [dragOver, setDragOver] = useState(false);
   const [toast, setToast] = useState<Toast | null>(null);
   const authRef = useRef<AuthState>(auth);
   const uploadQueue = useRef<Promise<void>>(Promise.resolve());
   const uploadInput = useRef<HTMLInputElement | null>(null);
   const taskSequence = useRef(0);
   const toastTimer = useRef<number | undefined>(undefined);
+  const dragDepth = useRef(0);
   const gallerySelectionSurface = useRef<HTMLElement | null>(null);
   const marqueeGesture = useRef<MarqueeGesture | null>(null);
-  const groupedImages = timelineGroups(images);
+  const groupedImages = useMemo(() => timelineGroups(images), [images]);
   const previewIndex = preview ? images.findIndex((image) => image.id === preview.id) : -1;
   authRef.current = auth;
 
@@ -151,7 +166,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const preventDefaultContextMenu = (event: MouseEvent) => event.preventDefault();
+    const preventDefaultContextMenu = (event: MouseEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest("input, textarea, [contenteditable='true'], code")) return;
+      event.preventDefault();
+    };
     document.addEventListener("contextmenu", preventDefaultContextMenu);
     return () => document.removeEventListener("contextmenu", preventDefaultContextMenu);
   }, []);
@@ -223,7 +242,7 @@ export default function App() {
         void refresh(range, controller.signal, true);
       }, 250);
     };
-    const unsubscribe = subscribeGalleryChanges(requestBackgroundRefresh);
+    const unsubscribe = subscribeGalleryChanges(requestBackgroundRefresh, requestBackgroundRefresh);
     const pollingTimer = window.setInterval(requestBackgroundRefresh, 2 * 60 * 1000);
 
     return () => {
@@ -266,7 +285,7 @@ export default function App() {
       if (authRef.current !== "authenticated") return;
       controller?.abort();
       controller = new AbortController();
-      void refresh(range, controller.signal);
+      void refresh(range, controller.signal, true);
     };
 
     document.addEventListener("visibilitychange", handleVisibilityChange);
@@ -300,9 +319,14 @@ export default function App() {
       notify("请先输入 Token", true);
       return;
     }
-    const files = incoming.filter((file) => isSupportedPastedMedia(file.type)).slice(0, MAX_PASTE_FILES);
-    if (files.length === 0) return;
-    if (incoming.length > MAX_PASTE_FILES) notify(`一次最多上传 ${MAX_PASTE_FILES} 个文件`, true);
+    if (incoming.length === 0) return;
+    const supported = incoming.filter((file) => isSupportedPastedMedia(file.type, file.name));
+    if (supported.length === 0) {
+      notify("仅支持图片或 MP4 视频", true);
+      return;
+    }
+    const files = supported.slice(0, MAX_PASTE_FILES);
+    if (supported.length > MAX_PASTE_FILES) notify(`一次最多上传 ${MAX_PASTE_FILES} 个文件`, true);
 
     const jobs = files.map((file) => {
       const id = `upload-${Date.now()}-${taskSequence.current++}`;
@@ -320,12 +344,20 @@ export default function App() {
     uploadQueue.current = uploadQueue.current.then(async () => {
       const successful: ImageItem[] = [];
       const failures: string[] = [];
-      for (const { id, file } of uploadable) {
+      const prepareJob = (job: { id: string; file: File }): Promise<File> => {
+        if (isMP4File(job.file)) return Promise.resolve(job.file);
+        updateTask(job.id, { state: "optimizing", progress: 0 });
+        return prepareImageForUpload(job.file);
+      };
+
+      let nextPrepared: Promise<File> | null = uploadable.length > 0 ? prepareJob(uploadable[0]) : null;
+      for (let index = 0; index < uploadable.length; index++) {
+        const { id } = uploadable[index];
         try {
-          const isVideo = file.type.toLowerCase() === "video/mp4";
-          if (!isVideo) updateTask(id, { state: "optimizing", progress: 0 });
-          const prepared = isVideo ? file : await prepareImageForUpload(file);
-          updateTask(id, { state: "uploading" });
+          const prepared = await nextPrepared!;
+          // Pipeline precompression of the next file while uploading the current one.
+          nextPrepared = index + 1 < uploadable.length ? prepareJob(uploadable[index + 1]) : null;
+          updateTask(id, { state: "uploading", progress: 0 });
           const image = await uploadImage(
             prepared,
             (progress) => updateTask(id, { progress }),
@@ -333,15 +365,18 @@ export default function App() {
           );
           setImages((current) => [image, ...current.filter((item) => item.id !== image.id)]);
           successful.push(image);
+          updateTask(id, { state: "done", progress: 100 });
         } catch (reason) {
           const message = reason instanceof Error ? reason.message : "上传失败";
           failures.push(message);
+          finishTask(id);
           if (reason instanceof APIError && reason.status === 401) {
             expireSession();
             break;
           }
-        } finally {
-          finishTask(id);
+          if (index + 1 < uploadable.length && !nextPrepared) {
+            nextPrepared = prepareJob(uploadable[index + 1]);
+          }
         }
       }
 
@@ -382,16 +417,16 @@ export default function App() {
     return () => window.removeEventListener("paste", handlePaste);
   }, [enqueueFiles]);
 
-  async function copyImage(image: ImageItem) {
+  const copyImage = useCallback(async (image: ImageItem) => {
     try {
       await copyText(absoluteImageURL(image.url));
       notify("链接已复制");
     } catch (reason) {
       notify(reason instanceof Error ? reason.message : "复制失败", true);
     }
-  }
+  }, [notify]);
 
-  async function removeImages(ids: string[]) {
+  const removeImages = useCallback(async (ids: string[]) => {
     if (ids.length === 0 || !window.confirm(ids.length === 1 ? "永久删除这项媒体？" : `永久删除选中的 ${ids.length} 项媒体？`)) return;
     try {
       const deleted = await deleteImages(ids);
@@ -402,21 +437,58 @@ export default function App() {
         await refresh(range);
       }
       setSelected(new Set());
-      if (preview && ids.includes(preview.id)) setPreview(null);
+      setPreview((current) => current && ids.includes(current.id) ? null : current);
       notify(deleted > 0 ? `已永久删除 ${deleted} 项媒体` : "媒体不存在或不属于当前空间", deleted === 0);
     } catch (reason) {
       if (reason instanceof APIError && reason.status === 401) expireSession();
       else notify(reason instanceof Error ? reason.message : "删除失败", true);
     }
-  }
+  }, [expireSession, notify, range, refresh]);
 
-  function toggleSelected(id: string) {
+  const removeSingleImage = useCallback((id: string) => {
+    void removeImages([id]);
+  }, [removeImages]);
+
+  const longSelectImage = useCallback((id: string) => {
+    setSelected((current) => new Set(current).add(id));
+  }, []);
+
+  const toggleSelected = useCallback((id: string) => {
     setSelected((current) => {
       const next = new Set(current);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
+  }, []);
+
+  function handleDragEnter(event: ReactDragEvent<HTMLElement>) {
+    if (!event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    dragDepth.current += 1;
+    setDragOver(true);
+  }
+
+  function handleDragOver(event: ReactDragEvent<HTMLElement>) {
+    if (!event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+  }
+
+  function handleDragLeave(event: ReactDragEvent<HTMLElement>) {
+    if (!event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    dragDepth.current = Math.max(0, dragDepth.current - 1);
+    if (dragDepth.current === 0) setDragOver(false);
+  }
+
+  function handleDrop(event: ReactDragEvent<HTMLElement>) {
+    if (!event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    dragDepth.current = 0;
+    setDragOver(false);
+    const files = Array.from(event.dataTransfer.files ?? []);
+    if (files.length > 0) enqueueFiles(files);
   }
 
   function beginMarqueeSelection(event: ReactPointerEvent<HTMLElement>) {
@@ -425,10 +497,20 @@ export default function App() {
     if (target.closest(".image-card, button, a, input, textarea, select, [contenteditable='true']")) return;
 
     event.preventDefault();
+    const cardRects: CachedCardRect[] = [];
+    gallerySelectionSurface.current?.querySelectorAll<HTMLElement>(".image-card[data-image-id]").forEach((card) => {
+      const id = card.dataset.imageId;
+      if (!id) return;
+      const rect = card.getBoundingClientRect();
+      cardRects.push({ id, left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom });
+    });
     marqueeGesture.current = {
       pointerId: event.pointerId,
       originX: event.clientX,
       originY: event.clientY,
+      originScrollX: window.scrollX,
+      originScrollY: window.scrollY,
+      cardRects,
       initialSelection: new Set(selected),
       additive: event.metaKey || event.ctrlKey || event.shiftKey,
       active: false,
@@ -439,19 +521,28 @@ export default function App() {
   function updateMarqueeSelection(event: ReactPointerEvent<HTMLElement>) {
     const gesture = marqueeGesture.current;
     if (!gesture || gesture.pointerId !== event.pointerId) return;
+    const scrollDeltaX = window.scrollX - gesture.originScrollX;
+    const scrollDeltaY = window.scrollY - gesture.originScrollY;
+    const adjustedOriginX = gesture.originX - scrollDeltaX;
+    const adjustedOriginY = gesture.originY - scrollDeltaY;
     if (!gesture.active
-      && Math.hypot(event.clientX - gesture.originX, event.clientY - gesture.originY) < MARQUEE_DRAG_THRESHOLD) return;
+      && Math.hypot(event.clientX - adjustedOriginX, event.clientY - adjustedOriginY) < MARQUEE_DRAG_THRESHOLD) return;
 
     gesture.active = true;
     event.preventDefault();
-    const box = selectionBoxBetween(gesture.originX, gesture.originY, event.clientX, event.clientY);
+    const box = selectionBoxBetween(adjustedOriginX, adjustedOriginY, event.clientX, event.clientY);
     const next = gesture.additive ? new Set(gesture.initialSelection) : new Set<string>();
-    gallerySelectionSurface.current?.querySelectorAll<HTMLElement>(".image-card[data-image-id]").forEach((card) => {
-      if (intersectsSelectionBox(card.getBoundingClientRect(), box)) {
-        const id = card.dataset.imageId;
-        if (id) next.add(id);
-      }
-    });
+    for (const card of gesture.cardRects) {
+      const shifted = scrollDeltaX === 0 && scrollDeltaY === 0
+        ? card
+        : {
+          left: card.left - scrollDeltaX,
+          top: card.top - scrollDeltaY,
+          right: card.right - scrollDeltaX,
+          bottom: card.bottom - scrollDeltaY,
+        };
+      if (intersectsSelectionBox(shifted, box)) next.add(card.id);
+    }
     setSelectionBox(box);
     setSelected(next);
   }
@@ -519,8 +610,18 @@ export default function App() {
         </div>
       </header>
 
-      <main className="gallery-shell">
-        <div className="paste-line"><kbd>Ctrl</kbd><span>+</span><kbd>V</kbd><span>粘贴图片或 MP4 视频即可上传</span></div>
+      <main
+        className={`gallery-shell${dragOver ? " gallery-shell--drag-over" : ""}`}
+        onDragEnter={handleDragEnter}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+      >
+        <div className="paste-line">
+          <kbd>{IS_APPLE_PLATFORM ? "⌘" : "Ctrl"}</kbd><span>+</span><kbd>V</kbd>
+          <span>粘贴、拖拽图片或 MP4 视频，或</span>
+          <button className="paste-line__upload" type="button" onClick={() => uploadInput.current?.click()}>选择文件</button>
+        </div>
         <div className="mobile-upload">
           <button className="primary-button" type="button" onClick={() => uploadInput.current?.click()}>点击上传</button>
           <input
@@ -578,11 +679,11 @@ export default function App() {
                       image={image}
                       selected={selected.has(image.id)}
                       selectionMode={selected.size > 0}
-                      onOpen={() => setPreview(image)}
-                      onCopy={() => void copyImage(image)}
-                      onDelete={() => void removeImages([image.id])}
-                      onLongSelect={() => setSelected((current) => new Set(current).add(image.id))}
-                      onToggleSelect={() => toggleSelected(image.id)}
+                      onOpen={setPreview}
+                      onCopy={copyImage}
+                      onDelete={removeSingleImage}
+                      onLongSelect={longSelectImage}
+                      onToggleSelect={toggleSelected}
                     />
                   ))}
                 </div>
@@ -602,7 +703,7 @@ export default function App() {
             ) : null}
           </section>
         ) : null}
-        {images.length === 100 ? <p className="list-limit">当前显示最近 100 项</p> : null}
+        {images.length >= 100 ? <p className="list-limit">当前显示最近 100 项</p> : null}
       </main>
 
       {selected.size > 0 ? (

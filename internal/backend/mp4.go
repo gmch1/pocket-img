@@ -232,33 +232,62 @@ func (p *mp4Parser) inspectTrack(box mp4Box, mediaData []mp4Range) (mp4Track, er
 	if trackHeader.typ == "" || media.typ == "" {
 		return mp4Track{}, errInvalidMP4
 	}
-	if err := p.validateTrackHeader(trackHeader); err != nil {
+	rotated, err := p.validateTrackHeader(trackHeader)
+	if err != nil {
 		return mp4Track{}, err
 	}
-	return p.inspectMedia(media, mediaData)
+	track, err := p.inspectMedia(media, mediaData)
+	if err != nil {
+		return mp4Track{}, err
+	}
+	if rotated && track.handler == "vide" {
+		track.width, track.height = track.height, track.width
+	}
+	return track, nil
 }
 
-func (p *mp4Parser) validateTrackHeader(box mp4Box) error {
+func (p *mp4Parser) validateTrackHeader(box mp4Box) (bool, error) {
 	version, err := p.fullBoxVersion(box)
 	if err != nil {
-		return err
+		return false, err
 	}
 	minimum := int64(84)
 	trackIDOffset := int64(12)
+	matrixOffset := int64(40)
 	if version == 1 {
 		minimum = 96
 		trackIDOffset = 20
+		matrixOffset = 52
 	} else if version != 0 {
-		return errInvalidMP4
+		return false, errInvalidMP4
 	}
 	if box.payloadSize() < minimum {
-		return errInvalidMP4
+		return false, errInvalidMP4
 	}
 	trackID, err := p.uint32At(box.payloadStart + trackIDOffset)
 	if err != nil || trackID == 0 {
-		return errInvalidMP4
+		return false, errInvalidMP4
 	}
-	return nil
+	// ISO/IEC 14496-12 tkhd matrix stores 3x3 fixed-point values (a, b, u, c, d, ...).
+	// A 90 or 270 degree rotation has a == 0, d == 0 and non-zero b, c.
+	a, err := p.uint32At(box.payloadStart + matrixOffset)
+	if err != nil {
+		return false, err
+	}
+	b, err := p.uint32At(box.payloadStart + matrixOffset + 4)
+	if err != nil {
+		return false, err
+	}
+	c, err := p.uint32At(box.payloadStart + matrixOffset + 12)
+	if err != nil {
+		return false, err
+	}
+	d, err := p.uint32At(box.payloadStart + matrixOffset + 16)
+	if err != nil {
+		return false, err
+	}
+	rotated := a == 0 && d == 0 && b != 0 && c != 0
+	return rotated, nil
 }
 
 func (p *mp4Parser) inspectMedia(box mp4Box, mediaData []mp4Range) (mp4Track, error) {
@@ -608,6 +637,7 @@ func (p *mp4Parser) validateTimeToSample(box mp4Box) (uint64, error) {
 		return 0, errInvalidMP4
 	}
 	var samples uint64
+	var totalDuration uint64
 	for index := uint32(0); index < count; index++ {
 		entryOffset := box.payloadStart + 8 + int64(index)*8
 		entrySamples, err := p.uint32At(entryOffset)
@@ -615,10 +645,14 @@ func (p *mp4Parser) validateTimeToSample(box mp4Box) (uint64, error) {
 			return 0, errInvalidMP4
 		}
 		delta, err := p.uint32At(entryOffset + 4)
-		if err != nil || delta == 0 || samples > ^uint64(0)-uint64(entrySamples) {
+		if err != nil || samples > ^uint64(0)-uint64(entrySamples) {
 			return 0, errInvalidMP4
 		}
 		samples += uint64(entrySamples)
+		totalDuration += uint64(delta)
+	}
+	if totalDuration == 0 {
+		return 0, errInvalidMP4
 	}
 	return samples, nil
 }

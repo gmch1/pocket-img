@@ -32,6 +32,9 @@ data class BackendSnapshot(
 )
 
 object BackendRuntime {
+    private val dataBytesLock = Any()
+    private const val MAX_RUNTIME_LOG_BYTES = 8L * 1024 * 1024
+    private const val RETAINED_LOG_TAIL_BYTES = 256 * 1024
     @Volatile private var child: Process? = null
     @Volatile private var childPid: Int? = null
     @Volatile private var cachedDataBytes = 0L
@@ -142,6 +145,8 @@ object BackendRuntime {
         val pid = ownedPid(context)
         val healthy = isHealthy(port)
         val dataDir = ServiceSettings.dataDir(context)
+        val logFile = ServiceSettings.logFile(context)
+        trimLogIfOversized(logFile)
         return BackendSnapshot(
             running = healthy && pid != null,
             portBusy = healthy && pid == null,
@@ -150,7 +155,7 @@ object BackendRuntime {
             startedAtMillis = pid?.let { ServiceSettings.startedAtFile(context).readTextOrNull()?.toLongOrNull() },
             dataBytes = dataBytes(dataDir),
             freeBytes = dataDir.usableSpace,
-            logTail = tail(ServiceSettings.logFile(context), 12_000),
+            logTail = tail(logFile, 12_000),
             tunnel = tunnelSnapshot(context, healthy && pid != null),
         )
     }
@@ -226,13 +231,32 @@ object BackendRuntime {
         root.walkTopDown().filter(File::isFile).sumOf(File::length)
     }.getOrDefault(0)
 
-    @Synchronized
-    private fun dataBytes(root: File): Long {
+    private fun dataBytes(root: File): Long = synchronized(dataBytesLock) {
         val now = System.currentTimeMillis()
         if (now - cachedDataBytesAt < 10_000) return cachedDataBytes
         cachedDataBytes = directoryBytes(root)
         cachedDataBytesAt = now
         return cachedDataBytes
+    }
+
+    private fun trimLogIfOversized(log: File) {
+        runCatching {
+            if (!log.isFile || log.length() <= MAX_RUNTIME_LOG_BYTES) return
+            val retained = log.inputStream().use { input ->
+                val skip = (log.length() - RETAINED_LOG_TAIL_BYTES).coerceAtLeast(0)
+                var remaining = skip
+                while (remaining > 0) {
+                    val skipped = input.skip(remaining)
+                    if (skipped <= 0) break
+                    remaining -= skipped
+                }
+                input.readBytes()
+            }
+            java.io.RandomAccessFile(log, "rw").use { raf ->
+                raf.setLength(0)
+                raf.write(retained)
+            }
+        }
     }
 
     private fun tail(file: File, maxBytes: Int): String = runCatching {
