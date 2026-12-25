@@ -21,7 +21,7 @@ func TestRateLimitDefaults(t *testing.T) {
 	if cfg.UploadPerHour != 500 || cfg.UploadConcurrentPerOwner != 2 {
 		t.Fatalf("upload defaults=%+v", cfg)
 	}
-	if cfg.OriginalPerHour != 500 {
+	if cfg.OriginalPerHour != 500 || cfg.VideoRangesPerHour != 2000 {
 		t.Fatalf("original defaults=%+v", cfg)
 	}
 	if cfg.ThumbnailPerImagePerMinute != 5 || cfg.ThumbnailPerImagePerHour != 10 || cfg.ThumbnailPerOwnerPerHour != 2000 {
@@ -185,18 +185,44 @@ func TestPublicImageLimitUsesOwningSpace(t *testing.T) {
 
 	assertStatus(t, getRequest(t, backend.http.URL+aliceImage.URL), http.StatusOK)
 	assertRateLimited(t, getRequest(t, backend.http.URL+aliceImage.URL))
-	// Subsequent HTTP Range chunks should not be blocked by the initial-view quota.
-	rangeReq, err := http.NewRequest(http.MethodGet, backend.http.URL+aliceImage.URL, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rangeReq.Header.Set("Range", "bytes=1-4")
-	rangeResp, err := http.DefaultClient.Do(rangeReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertStatus(t, rangeResp, http.StatusPartialContent)
+	assertRateLimited(t, requestRange(t, backend.http.URL+aliceImage.URL, "bytes=1-4", ""))
 	assertStatus(t, getRequest(t, backend.http.URL+bobImage.URL), http.StatusOK)
+}
+
+func requestRange(t *testing.T, url, byteRange, ifRange string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Range", byteRange)
+	if ifRange != "" {
+		req.Header.Set("If-Range", ifRange)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+func TestVideoContinuationHasSeparateBoundedBudget(t *testing.T) {
+	cfg := testConfig(t.TempDir(), map[string]string{"alice": testToken})
+	cfg.RateLimits.OriginalPerHour = 1
+	cfg.RateLimits.VideoRangesPerHour = 2
+	backend := newTestBackendWithConfig(t, cfg)
+	backend.login(t)
+	video := backend.upload(t, "clip.mp4", makeH264MP4(t, 1280, 720))
+	url := backend.http.URL + video.URL
+	assertStatus(t, requestRange(t, url, "bytes=0-7", ""), http.StatusPartialContent)
+	assertRateLimited(t, getRequest(t, url))
+	for _, spec := range []string{"bytes=0-", "bytes=-10", "bytes=1-2,4-5", "bytes=4-1", "bytes=1-x", "bytes=99999999-"} {
+		assertRateLimited(t, requestRange(t, url, spec, ""))
+	}
+	assertRateLimited(t, requestRange(t, url, "bytes=1-", "\"stale\""))
+	assertStatus(t, requestRange(t, url, "bytes=4-7", ""), http.StatusPartialContent)
+	assertStatus(t, requestRange(t, url, "bytes=8-", ""), http.StatusPartialContent)
+	assertRateLimited(t, requestRange(t, url, "bytes=12-", ""))
 }
 
 func TestThumbnailLimitReturns429ForOwningSpace(t *testing.T) {

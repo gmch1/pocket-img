@@ -87,6 +87,8 @@ type Server struct {
 	thumbnailWake  chan struct{}
 	rateLimits     *rateLimiter
 	galleryEvents  *galleryEvents
+	streamStop     chan struct{}
+	streamStopOnce sync.Once
 	clientDownload *clientDownload
 	workerWG       sync.WaitGroup
 	imageLocks     *keyedMutex
@@ -200,6 +202,7 @@ func New(cfg Config) (*Server, error) {
 		thumbnailWake:  make(chan struct{}, 1),
 		rateLimits:     newRateLimiter(cfg.RateLimits),
 		galleryEvents:  newGalleryEvents(),
+		streamStop:     make(chan struct{}),
 		clientDownload: clientDownload,
 		imageLocks:     newKeyedMutex(),
 	}
@@ -321,8 +324,14 @@ func (s *Server) Handler() http.Handler {
 	return s.handler
 }
 
+// StopGalleryStreams releases current and future SSE handlers during HTTP shutdown.
+func (s *Server) StopGalleryStreams() {
+	s.streamStopOnce.Do(func() { close(s.streamStop) })
+}
+
 func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
+		s.StopGalleryStreams()
 		s.thumbnailStop()
 		s.freeMemMu.Lock()
 		if s.freeMemTimer != nil {
@@ -435,12 +444,7 @@ func (s *Server) cleanupExpiredImages(now time.Time) {
 			if s.thumbnailCtx.Err() != nil {
 				return
 			}
-			unlock := s.imageLocks.lock(record.ID)
-			err := s.processor.removeFiles(record.OwnerID, record.ID, record.Extension)
-			if err == nil {
-				err = s.store.deleteImage(s.thumbnailCtx, record.OwnerID, record.ID)
-			}
-			unlock()
+			err := s.removeImage(s.thumbnailCtx, record)
 			if err != nil && s.thumbnailCtx.Err() == nil {
 				failed = true
 				log.Printf("expired image cleanup failed for %s: %v", record.ID, err)
@@ -894,7 +898,7 @@ func (s *Server) streamGalleryEvents(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-s.thumbnailCtx.Done():
+		case <-s.streamStop:
 			return
 		case <-updates:
 			if _, err := io.WriteString(w, "event: gallery\ndata: {}\n\n"); err != nil {
@@ -984,6 +988,21 @@ func (s *Server) rangeStart(value string, now time.Time) (int64, error) {
 	}
 }
 
+func (s *Server) removeImage(ctx context.Context, record imageRecord) error {
+	unlock := s.imageLocks.lock(record.ID)
+	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.processor.removeFiles(record.OwnerID, record.ID, record.Extension); err != nil {
+		return err
+	}
+	// Once the files are gone, finish metadata cleanup even on disconnect.
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return s.store.deleteImage(cleanup, record.OwnerID, record.ID)
+}
+
 func (s *Server) deleteImages(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var request struct {
@@ -1021,12 +1040,7 @@ func (s *Server) deleteImages(w http.ResponseWriter, r *http.Request) {
 	deletedCount := 0
 	var deleteErr error
 	for _, record := range records {
-		unlock := s.imageLocks.lock(record.ID)
-		err := s.processor.removeFiles(record.OwnerID, record.ID, record.Extension)
-		if err == nil {
-			err = s.store.deleteImage(r.Context(), record.OwnerID, record.ID)
-		}
-		unlock()
+		err := s.removeImage(r.Context(), record)
 		if err != nil {
 			deleteErr = errors.Join(deleteErr, err)
 			continue
@@ -1061,11 +1075,14 @@ func (s *Server) serveFullImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
-	if !isSubsequentRangeRequest(r) {
-		if allowed, retryAfter := s.rateLimits.allowOriginal(now, record.OwnerID); !allowed {
-			s.rateLimits.reject(w, now, "original_hour", record.OwnerID, id, "", retryAfter)
+	if record.MediaType == "video/mp4" && isVideoContinuation(r, record.ByteSize) {
+		if allowed, retryAfter := s.rateLimits.allowVideoRange(now, record.OwnerID); !allowed {
+			s.rateLimits.reject(w, now, "video_range_hour", record.OwnerID, id, "", retryAfter)
 			return
 		}
+	} else if allowed, retryAfter := s.rateLimits.allowOriginal(now, record.OwnerID); !allowed {
+		s.rateLimits.reject(w, now, "original_hour", record.OwnerID, id, "", retryAfter)
+		return
 	}
 	s.serveFile(w, r, s.processor.fullPath(record.OwnerID, id, extension), record.MediaType)
 }
@@ -1132,21 +1149,26 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	})
 }
 
-func isSubsequentRangeRequest(r *http.Request) bool {
-	header := strings.TrimSpace(r.Header.Get("Range"))
-	if !strings.HasPrefix(strings.ToLower(header), "bytes=") {
+// Only a single, non-initial byte range qualifies. ServeContent may turn
+// conditional or overlapping range requests into full responses.
+func isVideoContinuation(r *http.Request, size int64) bool {
+	if r.Method != http.MethodGet || r.Header.Get("If-Range") != "" || len(r.Header.Values("Range")) != 1 {
 		return false
 	}
-	spec := strings.TrimSpace(header[len("bytes="):])
-	if comma := strings.IndexByte(spec, ','); comma >= 0 {
-		spec = spec[:comma]
-	}
-	startText, _, found := strings.Cut(spec, "-")
-	if !found || startText == "" {
+	spec, ok := strings.CutPrefix(r.Header.Get("Range"), "bytes=")
+	if !ok {
 		return false
 	}
-	start, err := strconv.ParseInt(strings.TrimSpace(startText), 10, 64)
-	return err == nil && start > 0
+	first, last, ok := strings.Cut(spec, "-")
+	start, err := strconv.ParseUint(first, 10, 63)
+	if !ok || err != nil || start == 0 || int64(start) >= size {
+		return false
+	}
+	if last == "" {
+		return true
+	}
+	end, err := strconv.ParseUint(last, 10, 63)
+	return err == nil && end >= start
 }
 
 func sameOrigin(r *http.Request) bool {

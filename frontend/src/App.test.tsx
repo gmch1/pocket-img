@@ -190,7 +190,7 @@ describe("App", () => {
     expect(await screen.findByRole("button", { name: "复制媒体链接" })).toBeTruthy();
   });
 
-  test("uploads a pasted MP4 without running image preparation", async () => {
+  test.each(["video/mp4", ""])("uploads pasted MP4 with MIME %j without image preparation", async (type) => {
     vi.mocked(listImages).mockResolvedValue(gallery([]));
     vi.mocked(uploadImage).mockImplementation(async (_file, onProgress) => {
       onProgress(100);
@@ -199,10 +199,10 @@ describe("App", () => {
 
     const { container } = render(<App />);
     await screen.findByText("粘贴第一张图片或视频");
-    const file = new File(["mp4"], "clip.mp4", { type: "video/mp4" });
+    const file = new File(["mp4"], "clip.MP4", { type });
     fireEvent.paste(window, {
       clipboardData: {
-        items: [{ kind: "file", type: "video/mp4", getAsFile: () => file }],
+        items: [{ kind: "file", type, getAsFile: () => file }],
       },
     });
 

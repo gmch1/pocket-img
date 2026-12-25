@@ -98,13 +98,10 @@ func run() error {
 
 	runContext, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
-	serverContext, cancelServers := context.WithCancel(runContext)
-	defer cancelServers()
 
 	tcpServer := &http.Server{
 		Addr:              envString("PIH_ADDR", "127.0.0.1:8080"),
 		Handler:           app.Handler(),
-		BaseContext:       func(net.Listener) context.Context { return serverContext },
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       envDuration("PIH_READ_TIMEOUT", 60*time.Second),
 		WriteTimeout:      envDuration("PIH_WRITE_TIMEOUT", 120*time.Second),
@@ -126,7 +123,6 @@ func run() error {
 		}()
 		servers = append(servers, &http.Server{
 			Handler:           app.FNOSHandler(),
-			BaseContext:       func(net.Listener) context.Context { return serverContext },
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       envDuration("PIH_READ_TIMEOUT", 60*time.Second),
 			WriteTimeout:      envDuration("PIH_WRITE_TIMEOUT", 120*time.Second),
@@ -164,7 +160,7 @@ func run() error {
 			HostKeySHA256:    os.Getenv("PIH_TUNNEL_HOST_KEY_SHA256"),
 			DeviceKeyComment: os.Getenv("PIH_TUNNEL_KEY_COMMENT"),
 		}
-		go tunnel.Run(serverContext, tunnelConfig)
+		go tunnel.Run(runContext, tunnelConfig)
 	}
 
 	var serveErr error
@@ -172,9 +168,8 @@ func run() error {
 	case <-runContext.Done():
 	case serveErr = <-serveErrors:
 	}
-	// Cancel active long-lived handlers (such as SSE streams) before Shutdown
-	// waits for in-flight HTTP requests to drain.
-	cancelServers()
+	// End SSE without cancelling in-flight uploads and deletes.
+	app.StopGalleryStreams()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for _, server := range servers {

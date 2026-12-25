@@ -27,8 +27,12 @@ type store struct {
 }
 
 func openStore(dataDir string) (*store, error) {
-	dbPath := filepath.Join(dataDir, "metadata.sqlite3")
-	db, err := sql.Open("sqlite", dbPath)
+	dbPath, err := filepath.Abs(filepath.Join(dataDir, "metadata.sqlite3"))
+	if err != nil {
+		return nil, fmt.Errorf("resolve sqlite path: %w", err)
+	}
+	dbURI := url.URL{Scheme: "file", Path: filepath.ToSlash(dbPath)}
+	db, err := sql.Open("sqlite", dbURI.String())
 	if err != nil {
 		return nil, err
 	}
@@ -123,17 +127,8 @@ func openStore(dataDir string) (*store, error) {
 		}
 	}
 
-	absDBPath, err := filepath.Abs(dbPath)
-	if err != nil {
-		db.Close()
-		return nil, fmt.Errorf("resolve sqlite path: %w", err)
-	}
-	readURI := (&url.URL{
-		Scheme:   "file",
-		Path:     filepath.ToSlash(absDBPath),
-		RawQuery: "_pragma=busy_timeout(5000)&_pragma=query_only(1)&_pragma=foreign_keys(1)",
-	}).String()
-	readDB, err := sql.Open("sqlite", readURI)
+	dbURI.RawQuery = "_pragma=busy_timeout(5000)&_pragma=query_only(1)&_pragma=foreign_keys(1)"
+	readDB, err := sql.Open("sqlite", dbURI.String())
 	if err != nil {
 		db.Close()
 		return nil, err

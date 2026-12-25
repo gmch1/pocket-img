@@ -232,6 +232,86 @@ func TestGalleryEventStreamNotifiesAfterUpload(t *testing.T) {
 	}
 }
 
+func TestStopGalleryStreamsLeavesStorageAvailable(t *testing.T) {
+	backend := newTestBackend(t)
+	backend.login(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, backend.http.URL+"/api/images/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := backend.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	backend.server.StopGalleryStreams()
+	backend.server.StopGalleryStreams()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || !bytes.Contains(body, []byte("event: ready")) {
+		t.Fatalf("stream did not close cleanly: %q, %v", body, err)
+	}
+	backend.upload(t, "pending.png", makePNG(t, 4, 4))
+}
+
+func TestRemoveImageFinishesMetadataAfterDisconnect(t *testing.T) {
+	backend := newTestBackend(t)
+	backend.login(t)
+	video := backend.upload(t, "clip.mp4", makeH264MP4(t, 1280, 720))
+	server := backend.server
+	record, found, err := server.store.getImageByID(t.Context(), video.ID)
+	if err != nil || !found {
+		t.Fatalf("lookup before delete: found=%v err=%v", found, err)
+	}
+
+	// Hold the only writer so we can disconnect after unlink but before DELETE.
+	writer, err := server.store.db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- server.removeImage(ctx, record) }()
+	path := server.processor.fullPath(record.OwnerID, record.ID, record.Extension)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("file removal timed out")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	writer.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := server.store.getImageByID(t.Context(), video.ID); err != nil || found {
+		t.Fatalf("lookup after delete: found=%v err=%v", found, err)
+	}
+}
+
+func TestStoreSpecialPath(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data ?#%+图库")
+	backend := newTestBackendWithTokens(t, dir, map[string]string{"alice": testToken})
+	backend.login(t)
+	backend.upload(t, "test.png", makePNG(t, 4, 4))
+	for _, db := range []*sql.DB{backend.server.store.db, backend.server.store.readDB} {
+		var path string
+		if err := db.QueryRow("SELECT file FROM pragma_database_list WHERE name='main'").Scan(&path); err != nil {
+			t.Fatal(err)
+		}
+		if path != filepath.Join(dir, "metadata.sqlite3") {
+			t.Fatalf("unexpected database path %q", path)
+		}
+	}
+}
+
 func readSSEEvent(reader *bufio.Reader) (string, error) {
 	var lines []string
 	for {

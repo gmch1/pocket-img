@@ -62,10 +62,10 @@ interface TimelineGroup {
 const SUPPORTED_EXTENSIONS = /\.(png|jpe?g|gif|webp|mp4)$/i;
 const IS_APPLE_PLATFORM = typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
 
-function isSupportedPastedMedia(type: string, fileName = ""): boolean {
-  const normalized = type.toLowerCase();
+function isSupportedMedia(file: File): boolean {
+  const normalized = file.type.toLowerCase();
   if (normalized.startsWith("image/") || normalized === "video/mp4") return true;
-  return normalized === "" && SUPPORTED_EXTENSIONS.test(fileName);
+  return normalized === "" && SUPPORTED_EXTENSIONS.test(file.name);
 }
 
 function isMP4File(file: File): boolean {
@@ -320,7 +320,7 @@ export default function App() {
       return;
     }
     if (incoming.length === 0) return;
-    const supported = incoming.filter((file) => isSupportedPastedMedia(file.type, file.name));
+    const supported = incoming.filter(isSupportedMedia);
     if (supported.length === 0) {
       notify("仅支持图片或 MP4 视频", true);
       return;
@@ -405,9 +405,9 @@ export default function App() {
   useEffect(() => {
     const handlePaste = (event: ClipboardEvent) => {
       const files = Array.from(event.clipboardData?.items ?? [])
-        .filter((item) => item.kind === "file" && isSupportedPastedMedia(item.type))
+        .filter((item) => item.kind === "file")
         .map((item) => item.getAsFile())
-        .filter((file): file is File => file !== null);
+        .filter((file): file is File => file !== null && isSupportedMedia(file));
       if (files.length === 0) return;
       event.preventDefault();
       enqueueFiles(files);

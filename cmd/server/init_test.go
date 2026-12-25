@@ -73,6 +73,10 @@ func TestInitProtectsExistingDataAndInvalidFiles(t *testing.T) {
 				if err := os.WriteFile(path, []byte(`{"admin":"keep"}`), 0o644); err != nil {
 					t.Fatal(err)
 				}
+				// Ensure the test mode survives a restrictive process umask.
+				if err := os.Chmod(path, 0o644); err != nil {
+					t.Fatal(err)
+				}
 			case "symlink":
 				if err := os.Symlink(filepath.Join(filepath.Dir(path), "missing"), path); err != nil {
 					t.Fatal(err)

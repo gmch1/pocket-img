@@ -146,6 +146,46 @@ final class ConfigurationTests: XCTestCase {
     }
 
     @MainActor
+    func testColorCopyConvertsDisplayP3ToSRGB() throws {
+        let window = CaptureWindow(
+            contentRect: CGRect(x: 100, y: 100, width: 20, height: 20),
+            styleMask: [.borderless], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let view = CaptureOverlayView(frame: CGRect(x: 0, y: 0, width: 20, height: 20))
+        window.contentView = view
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+
+        let bitmap = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        let p3 = try XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3))
+        let source = try XCTUnwrap(CGContext(
+            data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+            space: p3, bitmapInfo: bitmap
+        ))
+        let pixel = CGRect(x: 0, y: 0, width: 1, height: 1)
+        source.setFillColor(try XCTUnwrap(CGColor(
+            colorSpace: p3, components: [0.8, 0.4, 0.2, 1]
+        )))
+        source.fill(pixel)
+        let image = try XCTUnwrap(source.makeImage())
+        let reference = try XCTUnwrap(CGContext(
+            data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+            space: try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB)), bitmapInfo: bitmap
+        ))
+        reference.draw(image, in: pixel)
+        let rgb = try XCTUnwrap(reference.data).assumingMemoryBound(to: UInt8.self)
+        let expected = String(format: "#%02X%02X%02X", Int(rgb[0]), Int(rgb[1]), Int(rgb[2]))
+        XCTAssertNotEqual(expected, "#CC6633")
+
+        view.screenshot = image
+        view.initializeHoverPoint(atScreenPoint: CGPoint(x: 110, y: 110))
+        XCTAssertTrue(view.copySampledColor(to: pasteboard))
+        XCTAssertEqual(pasteboard.string(forType: .string), expected)
+    }
+
+    @MainActor
     func testColorCopyUsesPointerWindowInsteadOfKeyWindow() throws {
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }

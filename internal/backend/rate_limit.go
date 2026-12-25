@@ -270,6 +270,12 @@ func (limiter *rateLimiter) allowOriginal(now time.Time, ownerID string) (bool, 
 	})
 }
 
+func (limiter *rateLimiter) allowVideoRange(now time.Time, ownerID string) (bool, time.Duration) {
+	return limiter.windows.allow(now, windowRule{
+		key: "video-range-hour\x00" + ownerID, limit: limiter.cfg.VideoRangesPerHour, window: time.Hour,
+	})
+}
+
 func (limiter *rateLimiter) allowThumbnail(now time.Time, ownerID, imageID string) (bool, time.Duration) {
 	prefix := ownerID + "\x00" + imageID
 	return limiter.windows.allow(now,

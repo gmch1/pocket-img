@@ -202,7 +202,13 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     var screenshot: CGImage? {
         didSet {
             cachedScreenshotImage = nil
-            cachedScreenshotPixelData = screenshot?.dataProvider?.data
+            // The copied HEX value is sRGB. Other profiles need the color-managed draw below.
+            if let screenshot, screenshot.colorSpace?.name == CGColorSpace.sRGB,
+               screenshot.bitsPerComponent == 8, screenshot.bitsPerPixel == 32 {
+                cachedScreenshotPixelData = screenshot.dataProvider?.data
+            } else {
+                cachedScreenshotPixelData = nil
+            }
             needsDisplay = true
         }
     }
@@ -1270,9 +1276,7 @@ final class CaptureOverlayView: NSView, NSTextFieldDelegate {
     }
 
     private func sampleRGB(screenshot: CGImage, x: Int, y: Int) -> (Int, Int, Int)? {
-        if let pixelData = cachedScreenshotPixelData ?? screenshot.dataProvider?.data,
-           screenshot.bitsPerComponent == 8,
-           screenshot.bitsPerPixel == 32,
+        if let pixelData = cachedScreenshotPixelData,
            let bytes = CFDataGetBytePtr(pixelData) {
             let offset = y * screenshot.bytesPerRow + x * 4
             if offset >= 0 && offset + 3 < CFDataGetLength(pixelData) {

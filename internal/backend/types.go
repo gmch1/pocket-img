@@ -58,6 +58,7 @@ type RateLimitConfig struct {
 	UploadPerHour              int
 	UploadConcurrentPerOwner   int
 	OriginalPerHour            int
+	VideoRangesPerHour         int
 	ThumbnailPerImagePerMinute int
 	ThumbnailPerImagePerHour   int
 	ThumbnailPerOwnerPerHour   int
@@ -84,6 +85,9 @@ func (cfg RateLimitConfig) withDefaults() RateLimitConfig {
 	}
 	if cfg.OriginalPerHour <= 0 {
 		cfg.OriginalPerHour = 500
+	}
+	if cfg.VideoRangesPerHour <= 0 {
+		cfg.VideoRangesPerHour = 2000
 	}
 	if cfg.ThumbnailPerImagePerMinute <= 0 {
 		cfg.ThumbnailPerImagePerMinute = 5
